@@ -69,7 +69,7 @@ def evaluate_scan_submission(
     rppg = outcome.rppg
     hr_abstained = outcome.hr_abstained
 
-    processed_submission = _apply_server_side_voice_dsp(processed_submission)
+    processed_submission, voice_flags = _apply_server_side_voice_dsp(processed_submission)
     if not hr_abstained:
         processed_submission, spo2 = _apply_extracted_vitals(processed_submission, extracted_vitals)
     else:
@@ -98,7 +98,9 @@ def evaluate_scan_submission(
         anemia = _screen_anemia_if_applicable(processed_submission)
 
     anemia_flags = anemia.flags if anemia is not None and not anemia.applicable else []
-    combined_flags = list(dict.fromkeys(gate.flags + outcome.flags + quality_flags + anemia_flags))
+    combined_flags = list(
+        dict.fromkeys(gate.flags + outcome.flags + quality_flags + anemia_flags + voice_flags)
+    )
 
     return ScanEvaluation(
         submission=processed_submission,
@@ -281,22 +283,50 @@ def _abstain_on_signal_failure(
     )
 
 
-def _apply_server_side_voice_dsp(submission: ScanResultSubmit) -> ScanResultSubmit:
+VOICE_FLAG_PREFIX = "voice_"
+
+
+def _apply_server_side_voice_dsp(
+    submission: ScanResultSubmit,
+) -> tuple[ScanResultSubmit, list[str]]:
+    """Run server-side voice DSP on submitted audio and reconcile it with client values.
+
+    - Voice processor flags are propagated as ``voice_<flag>`` evaluation flags (B8), so
+      the user and downstream services can see why voice was or was not measured. The
+      prefix keeps them distinct from the quality gate's own ``high_noise`` flag.
+    - When the server abstains, client-computed ``voice_jitter_pct`` and
+      ``voice_shimmer_pct`` are cleared to None instead of passing through unverified
+      (B7). The client's ``audio_snr_db`` is left as submitted.
+    - When the server measures, its values replace the client's. ``audio_snr_db`` is only
+      replaced by a measured server SNR, never by a sentinel.
+    """
     if not submission.audio_samples:
-        return submission
+        return submission, []
 
     audio = build_audio_samples(submission.audio_samples)
     voice = process_audio(audio)
-    if voice.jitter_pct is None:
-        return submission
+    voice_flags = [f"{VOICE_FLAG_PREFIX}{flag}" for flag in voice.flags]
 
-    return submission.model_copy(
+    if voice.jitter_pct is None:
+        voice_flags.append(f"{VOICE_FLAG_PREFIX}abstained")
+        had_client_values = (
+            submission.voice_jitter_pct is not None or submission.voice_shimmer_pct is not None
+        )
+        if had_client_values:
+            voice_flags.append(f"{VOICE_FLAG_PREFIX}client_values_cleared")
+        cleared = submission.model_copy(
+            update={"voice_jitter_pct": None, "voice_shimmer_pct": None}
+        )
+        return cleared, list(dict.fromkeys(voice_flags))
+
+    updated = submission.model_copy(
         update={
             "voice_jitter_pct": voice.jitter_pct,
             "voice_shimmer_pct": voice.shimmer_pct,
             "audio_snr_db": voice.snr_db if voice.snr_db is not None else submission.audio_snr_db,
         }
     )
+    return updated, list(dict.fromkeys(voice_flags))
 
 
 def _apply_extracted_vitals(

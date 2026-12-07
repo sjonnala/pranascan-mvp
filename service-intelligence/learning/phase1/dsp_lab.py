@@ -51,7 +51,7 @@ def regularize_rgb_trace(
 ) -> tuple[np.ndarray, np.ndarray, float, list[str]]:
     """Apply the same timestamp validation and resampling logic as production."""
     flags: list[str] = []
-    timestamps_s, rgb = rppg_processor._validate_and_materialize(frames)
+    timestamps_s, rgb, _timestamp_flags = rppg_processor._validate_and_materialize(frames)
 
     diffs = np.diff(timestamps_s)
     median_dt = float(np.median(diffs[diffs > 0]))
