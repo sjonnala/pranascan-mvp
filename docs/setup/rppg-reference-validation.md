@@ -8,6 +8,23 @@ Use the offline validation harness in `service-intelligence/scripts/validate_rpp
 
 ## Required Inputs
 
+## Collect From The Phone
+
+In dev bypass mode, the scan debug panel now includes an `Export CSV` action.
+
+That export is designed for both spreadsheet review and the offline validator:
+
+- the first four columns remain `t_ms,r_mean,g_mean,b_mean`
+- extra columns carry session metadata, absolute timestamps, capture quality, and on-device rPPG outputs
+- each row also includes `captured_at_iso`, which makes it easier to align a scan with Apple Health or another reference export
+
+Suggested self-validation workflow:
+
+1. Run a scan on the phone with your reference device active.
+2. On the debug panel, tap `Export CSV` and save the file to Files or AirDrop it to your Mac.
+3. Export or convert your reference data so it has `timestamp_ms,hr_bpm`.
+4. Run the Python harness against the exported trace CSV and the reference CSV.
+
 ### RGB trace CSV
 
 Expected columns by default:
@@ -18,6 +35,8 @@ t_ms,r_mean,g_mean,b_mean
 33.3,96.0,112.6,82.3
 66.7,96.2,113.0,82.5
 ```
+
+The validator ignores any additional columns, so the phone-exported CSV can be used directly.
 
 ### Reference HR CSV
 

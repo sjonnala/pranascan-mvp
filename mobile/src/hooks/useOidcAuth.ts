@@ -10,8 +10,11 @@ import {
   toTokenResponse,
 } from '../auth/coreAuthSession';
 import { CoreUserProfile } from '../types';
+import { DEV_BYPASS_AUTH } from '../config/devBypass';
 
-WebBrowser.maybeCompleteAuthSession();
+if (!DEV_BYPASS_AUTH) {
+  WebBrowser.maybeCompleteAuthSession();
+}
 
 const OIDC_ISSUER =
   process.env.EXPO_PUBLIC_OIDC_ISSUER ?? 'http://localhost:8081/realms/pranapulse';
@@ -27,7 +30,6 @@ const REDIRECT_URI = AuthSession.makeRedirectUri({
   scheme: 'pranascan',
   path: 'auth/callback',
 });
-
 
 type AuthStatus = 'loading' | 'signed_out' | 'signed_in';
 
@@ -60,7 +62,6 @@ export function useOidcAuth(): UseOidcAuthReturn {
   const [user, setUser] = useState<CoreUserProfile | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
-
 
   const authRequestConfig = useMemo<AuthSession.AuthRequestConfig>(
     () => ({
