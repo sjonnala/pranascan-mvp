@@ -1,0 +1,21 @@
+{
+  "dataset_name": "example-public-dataset-fixture",
+  "sessions": [
+    {
+      "session_id": "fixture_trace_session",
+      "trace_csv": "./fixtures/trace.csv",
+      "reference_csv": "./fixtures/reference.csv",
+      "trace_columns": {
+        "t_ms": "t_ms",
+        "r_mean": "r_mean",
+        "g_mean": "g_mean",
+        "b_mean": "b_mean"
+      },
+      "reference_columns": {
+        "timestamp_ms": "timestamp_ms",
+        "hr_bpm": "hr_bpm",
+        "rr_ms": "rr_ms"
+      }
+    }
+  ]
+}
