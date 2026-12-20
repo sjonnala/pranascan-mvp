@@ -39,6 +39,22 @@ cd service-intelligence
 python -m pytest -q
 ```
 
+## Phase 1 Learning Lab
+
+Non-production learning artifacts for the rPPG/DSP Phase 1 track live under
+`learning/phase1/`.
+
+Core commands:
+
+```bash
+cd service-intelligence
+.venv/bin/python3 -m learning.phase1.dsp_lab --scenario hr_80 --output-dir /tmp/pranascan-phase1/week-02/hr_80
+.venv/bin/python3 -m learning.phase1.baselines --scenario hr_80 --output-dir /tmp/pranascan-phase1/week-03/hr_80
+.venv/bin/python3 -m learning.phase1.datasets --manifest ../docs/learning/phase-1-rppg-foundations/examples/public-dataset-manifest.example.json --output-dir /tmp/pranascan-phase1/week-04
+```
+
+Optional ROI and plotting dependencies are listed in `requirements-phase1.txt`.
+
 ## Internal Boundary
 
 `service-intelligence` now exposes the private compute boundary used by

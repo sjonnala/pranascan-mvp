@@ -80,17 +80,19 @@ export function PranaPulseScaffold({
 
         {scroll ? (
           <ScrollView
-            contentInsetAdjustmentBehavior="automatic"
+            scrollEnabled
+            alwaysBounceVertical
             style={{ flex: 1 }}
             contentContainerStyle={[
-              styles.contentContainer,
+              styles.scrollContent,
               { maxWidth: contentMaxWidth, paddingHorizontal: contentHorizontalPadding },
               { paddingBottom: contentBottomPadding },
               contentContainerStyle,
             ]}
+            bounces
             keyboardDismissMode="on-drag"
             keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
+            showsVerticalScrollIndicator
           >
             {children}
           </ScrollView>
@@ -145,6 +147,7 @@ const styles = StyleSheet.create({
   },
   backgroundLayer: {
     ...StyleSheet.absoluteFillObject,
+    zIndex: -1,
   },
   primaryBlob: {
     position: 'absolute',
@@ -224,6 +227,10 @@ const styles = StyleSheet.create({
   },
   contentContainer: {
     width: '100%',
+    alignSelf: 'center',
+    paddingTop: 18,
+  },
+  scrollContent: {
     alignSelf: 'center',
     paddingTop: 18,
   },
