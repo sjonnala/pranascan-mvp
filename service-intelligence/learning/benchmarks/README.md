@@ -43,7 +43,8 @@ python3.11 -m venv ~/.venvs/rppg-extract && ~/.venvs/rppg-extract/bin/pip instal
     --mae-max 5 --group-mae-max 5 --output-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
 
 # 5. Tables for the PR: PranaScan results, and the rPPG-Toolbox comparison.
-~/.venvs/pranascan/bin/python -m learning.benchmarks.report --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
+~/.venvs/pranascan/bin/python -m learning.benchmarks.report --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1 \
+    --extraction-report $PRANASCAN_DATA_ROOT/derived/ubfc/extraction_report.json
 ~/.venvs/pranascan/bin/python -m learning.benchmarks.toolbox_protocol \
     --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest_aligned.json \
     --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
@@ -56,12 +57,22 @@ gates read "insufficient evidence" rather than pass.
 
 | File | Job |
 |---|---|
-| `adapters/ubfc.py` | Finds `subjectN/` folders; parses `ground_truth.txt` (row 1 PPG, row 2 oximeter HR, row 3 time in s); capture and reference metadata |
+| `adapters/ubfc.py` | Finds `subjectN/` folders; parses `ground_truth.txt` (row 1 PPG, row 2 oximeter HR, row 3 time in s) and repairs repeated timestamps (see below); capture and reference metadata |
 | `ubfc_stream.py` | Lists the UBFC Drive folder and runs download, extract, delete per subject, so the whole dataset never sits on disk |
 | `build_manifest.py` | Per session: three patch traces plus a fused one, reference CSV on the video's clock, waveform and oximeter-HR CSVs, `extraction_report.json` (frames read, face loss, ground-truth length vs frames, reference vs oximeter HR) |
 | `align_check.py` | Lag between the production POS waveform and the contact PPG; reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
-| `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, and a per-subject error table |
+| `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, a per-subject error table, and (with `--extraction-report`) the subjects whose timestamps were repaired |
 | `toolbox_protocol.py` | Scores PranaScan's session HR against the rPPG-Toolbox label HR (FFT of the detrended, band-passed PPG) with the toolbox's metric and standard-error formulas, next to the toolbox paper's Table 7 UBFC-rPPG rows |
+
+## Repeated timestamps in `ground_truth.txt`
+
+9 of the 42 released files repeat a value in the time row (subjects 1, 4, 5, 9, 10, 18, 37, 49
+once each; subject46 three times); none goes backwards. `load_ground_truth` moves each repeat to
+the midpoint between its neighbours (a run is spread evenly; a repeat at the very end of a file
+is placed one median step after the previous sample), so sample counts still equal frame counts.
+`extraction_report.json` records `gt_repeated_timestamps` and a
+`gt_repeated_timestamps_repaired:N` warning per session, and `results.md` lists them. A file
+with more than 5 repeats (`MAX_REPEATED_TIMESTAMPS`) or any backwards step stops the build.
 
 ## Tests
 

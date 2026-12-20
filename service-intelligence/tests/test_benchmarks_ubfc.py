@@ -126,13 +126,98 @@ def test_ground_truth_rejects_bad_files(tmp_path):
     with pytest.raises(ValueError, match="differ in length"):
         ubfc.load_ground_truth(bad)
     t = np.arange(20) / FS
-    t[5] = t[4]
+    t[6] = t[4] - 0.001
     _write_ground_truth(bad, t, np.zeros(20), np.zeros(20))
-    with pytest.raises(ValueError, match="increasing"):
+    with pytest.raises(ValueError, match="goes backwards at sample 6"):
         ubfc.load_ground_truth(bad)
     bad.write_text("1 2\n")
     with pytest.raises(ValueError, match="3 rows"):
         ubfc.load_ground_truth(bad)
+
+
+def test_a_repeated_timestamp_moves_to_the_midpoint_of_its_neighbours(tmp_path):
+    # Mirrors subject5 (samples 19 and 20 share 0.670 s): one repeat inside the row.
+    t = np.arange(40) / FS
+    t[20] = t[19]
+    ppg, hr = np.sin(t), np.full(40, 70.0)
+    path = tmp_path / "ground_truth.txt"
+    _write_ground_truth(path, t, ppg, hr)
+    gt = ubfc.load_ground_truth(path)
+    assert gt.repeated_timestamps == 1
+    assert gt.n_samples == 40  # one sample per frame is preserved
+    assert gt.t_s[20] == pytest.approx((t[19] + t[21]) / 2, abs=1e-6)
+    assert np.all(np.diff(gt.t_s) > 0)
+    np.testing.assert_allclose(gt.ppg, ppg, atol=1e-6)  # only the time row changes
+    np.testing.assert_allclose(np.delete(gt.t_s, 20), np.delete(t, 20), atol=1e-6)
+    assert gt.rebased(1.0).repeated_timestamps == 1
+    assert gt.head(10).repeated_timestamps == 1
+
+
+def test_a_run_of_repeats_is_spread_evenly_and_a_trailing_repeat_uses_the_median_step():
+    t = np.array([0.0, 0.1, 0.2, 0.2, 0.2, 0.5, 0.6, 0.7, 0.7])
+    fixed, n = ubfc.repair_repeated_timestamps(t)
+    assert n == 3
+    np.testing.assert_allclose(fixed, [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8])
+    np.testing.assert_allclose(t, [0.0, 0.1, 0.2, 0.2, 0.2, 0.5, 0.6, 0.7, 0.7])  # input untouched
+
+
+def test_clean_time_rows_are_returned_unchanged():
+    t = np.arange(20) / FS
+    fixed, n = ubfc.repair_repeated_timestamps(t)
+    assert n == 0
+    np.testing.assert_array_equal(fixed, t)
+
+
+def test_repeat_limit_is_five_per_file(tmp_path):
+    def with_repeats(k: int) -> np.ndarray:
+        t = np.arange(60) / FS
+        for j in range(k):
+            t[10 * j + 5] = t[10 * j + 4]
+        return t
+
+    _, n = ubfc.repair_repeated_timestamps(with_repeats(ubfc.MAX_REPEATED_TIMESTAMPS))
+    assert n == ubfc.MAX_REPEATED_TIMESTAMPS == 5
+    path = tmp_path / "ground_truth.txt"
+    _write_ground_truth(path, with_repeats(6), np.zeros(60), np.zeros(60))
+    with pytest.raises(ValueError, match="6 repeated timestamps .limit 5"):
+        ubfc.load_ground_truth(path)
+
+
+def test_repaired_session_is_reported_and_listed_in_results(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    gt_path = root / "DATASET_2" / "subject1" / ubfc.GROUND_TRUTH_FILE
+    rows = [np.array(line.split(), dtype=float) for line in gt_path.read_text().splitlines()]
+    rows[2][300] = rows[2][299]
+    _write_ground_truth(gt_path, rows[2], rows[0], rows[1])
+    out = tmp_path / "out"
+    build_ubfc_manifest(
+        root,
+        out,
+        subjects=["subject1", "subject3"],
+        roi_mode="full_frame",
+        source_factory=_factory(videos),
+        delete_videos=True,
+    )
+    rep = json.loads((out / "extraction_report.json").read_text())
+    by_id = {r["subject_id"]: r for r in rep["sessions"]}
+    assert by_id["subject1"]["gt_repeated_timestamps"] == 1
+    assert by_id["subject1"]["warnings"] == ["gt_repeated_timestamps_repaired:1"]
+    assert by_id["subject1"]["gt_minus_frames"] == 0
+    assert by_id["subject3"]["gt_repeated_timestamps"] == 0
+    assert by_id["subject3"]["warnings"] == []
+    assert not (root / "DATASET_2" / "subject1" / "vid.avi").exists()  # repair is not a failure
+    manifest = json.loads((out / "manifest.json").read_text())
+    meta = {e["session_id"]: e["metadata"] for e in manifest["sessions"]}
+    assert meta["ubfc2_subject1"]["gt_repeated_timestamps"] == 1
+
+    md = report.render_repairs(out / "extraction_report.json")
+    assert "1 of 2 sessions" in md and "| subject1 | 1 |" in md and "subject3" not in md
+
+
+def test_render_repairs_says_so_when_nothing_was_repaired(tmp_path):
+    path = tmp_path / "extraction_report.json"
+    path.write_text(json.dumps({"sessions": [{"subject_id": "subject3"}]}))
+    assert "No session needed a repair (1 sessions)." in report.render_repairs(path)
 
 
 def test_manifest_metadata_passes_the_licence_guard(raw_ubfc):
@@ -193,6 +278,9 @@ def test_build_manifest_end_to_end_and_eval_kit_scores_it(raw_ubfc, tmp_path):
 
     md = report.render(tmp_path / "run")
     assert "| subject1 |" in md and "prod_pos" in md
+    assert "timestamp repairs" not in md
+    md = report.render(tmp_path / "run", extraction_report=out / "extraction_report.json")
+    assert "No session needed a repair (3 sessions)." in md
 
 
 def test_face_loss_is_counted_and_reference_stays_on_the_video_clock(raw_ubfc, tmp_path):

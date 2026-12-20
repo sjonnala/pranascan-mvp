@@ -15,6 +15,13 @@ sampled once per video frame, so row 3 and the video share a clock that starts a
 frame. ``build_manifest`` checks both assumptions per session (sample count vs frames read, and
 reference HR vs the oximeter's HR) and ``align_check`` measures the lag.
 
+Repeated timestamps: 9 of the 42 released files repeat a value in row 3 (one sample, three in
+subject46); none goes backwards. ``load_ground_truth`` repairs up to
+``MAX_REPEATED_TIMESTAMPS`` per file by moving each repeat to the midpoint between its
+neighbours (a run of k repeats is spread evenly; a repeat at the very end, which has no right
+neighbour, is placed one median sample step after the previous sample). Sample counts stay equal
+to the frame count. More repeats than the limit, or any step backwards, is an error.
+
 Capture facts below come from Bobbia et al. 2017 (Pattern Recognition Letters 124) as cited on
 the dataset page; treat them as [U] until checked against the files. Licence: none published,
 shared for research, pinned as ``no_licence`` -> ``bench_only`` by ``dataset_model``.
@@ -50,6 +57,9 @@ REFERENCE: dict[str, Any] = {
     "fs_hz": 30.0,
 }
 
+# Most repeats in one released file is 3 (subject46); above this, a file is treated as damaged.
+MAX_REPEATED_TIMESTAMPS = 5
+
 _NUMBER = re.compile(r"(\d+)")
 
 
@@ -73,6 +83,8 @@ class UbfcGroundTruth:
     t_s: np.ndarray
     ppg: np.ndarray
     hr_device_bpm: np.ndarray
+    #: How many repeated timestamps ``load_ground_truth`` moved (see ``repair_repeated_timestamps``).
+    repeated_timestamps: int = 0
 
     @property
     def n_samples(self) -> int:
@@ -90,7 +102,18 @@ class UbfcGroundTruth:
 
     def rebased(self, origin_s: float = 0.0) -> UbfcGroundTruth:
         """Same signals with time shifted so the first sample sits at ``origin_s``."""
-        return UbfcGroundTruth(self.t_s - self.t_s[0] + origin_s, self.ppg, self.hr_device_bpm)
+        return UbfcGroundTruth(
+            self.t_s - self.t_s[0] + origin_s,
+            self.ppg,
+            self.hr_device_bpm,
+            self.repeated_timestamps,
+        )
+
+    def head(self, n: int) -> UbfcGroundTruth:
+        """The first ``n`` samples, keeping the repair count."""
+        return UbfcGroundTruth(
+            self.t_s[:n], self.ppg[:n], self.hr_device_bpm[:n], self.repeated_timestamps
+        )
 
 
 def _subject_sort_key(subject_id: str) -> tuple[int, str]:
@@ -133,6 +156,60 @@ def select_recordings(
     return picked
 
 
+def repair_repeated_timestamps(
+    t_s: np.ndarray,
+    *,
+    max_repeats: int = MAX_REPEATED_TIMESTAMPS,
+    source: str | Path = "time row",
+) -> tuple[np.ndarray, int]:
+    """Return ``(repaired copy of t_s, number of repeated samples moved)``.
+
+    A sample whose time equals the previous one is a repeat. A run of ``k`` repeats after the
+    value ``a`` and before the next distinct value ``b`` is spread evenly over ``(a, b)``; for
+    ``k == 1`` that is the midpoint. A run at the end of the row has no ``b`` and is placed at
+    ``a + i * median_step``. Raises ``ValueError`` if time ever goes backwards, or if there are
+    more than ``max_repeats`` repeats.
+    """
+    t = np.array(t_s, dtype=np.float64, copy=True)
+    d = np.diff(t)
+    back = np.flatnonzero(d < 0)
+    if back.size:
+        i = int(back[0])
+        raise ValueError(
+            f"UBFC time row in {source} goes backwards at sample {i + 1} "
+            f"({t[i]:.6f} s -> {t[i + 1]:.6f} s); not repairing."
+        )
+    repeats = int(np.count_nonzero(d == 0))
+    if repeats == 0:
+        return t, 0
+    if repeats > max_repeats:
+        raise ValueError(
+            f"UBFC time row in {source} has {repeats} repeated timestamps "
+            f"(limit {max_repeats}); not repairing."
+        )
+    step = float(np.median(d[d > 0]))
+    n = t.size
+    i = 1
+    while i < n:
+        if t[i] != t[i - 1]:
+            i += 1
+            continue
+        anchor = i - 1
+        end = i
+        while end + 1 < n and t[end + 1] == t[anchor]:
+            end += 1
+        k = end - anchor
+        offsets = np.arange(1, k + 1, dtype=np.float64)
+        if end + 1 < n:
+            t[anchor + 1 : end + 1] = t[anchor] + (t[end + 1] - t[anchor]) * offsets / (k + 1)
+        else:
+            t[anchor + 1 : end + 1] = t[anchor] + step * offsets
+        i = end + 1
+    if np.any(np.diff(t) <= 0):  # pragma: no cover - guarded by the checks above
+        raise AssertionError(f"Timestamp repair left a non-increasing step in {source}.")
+    return t, repeats
+
+
 def load_ground_truth(path: str | Path) -> UbfcGroundTruth:
     """Parse the three rows (PPG, HR, time in seconds) of a Dataset 2 ``ground_truth.txt``."""
     text = Path(path).read_text(encoding="utf-8")
@@ -149,9 +226,8 @@ def load_ground_truth(path: str | Path) -> UbfcGroundTruth:
         )
     if t_s.size < 16:
         raise ValueError(f"UBFC ground truth in {path} is too short ({t_s.size} samples).")
-    if np.any(np.diff(t_s) <= 0):
-        raise ValueError(f"UBFC time row in {path} is not strictly increasing.")
-    return UbfcGroundTruth(t_s=t_s, ppg=ppg, hr_device_bpm=hr)
+    t_s, repeats = repair_repeated_timestamps(t_s, source=path)
+    return UbfcGroundTruth(t_s=t_s, ppg=ppg, hr_device_bpm=hr, repeated_timestamps=repeats)
 
 
 def manifest_metadata(recording: UbfcRecording) -> dict[str, Any]:

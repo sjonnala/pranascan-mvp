@@ -96,6 +96,7 @@ class SessionReport:
     reference_hr_mean_bpm: float | None
     device_hr_mean_bpm: float | None
     reference_minus_device_bpm: float | None
+    gt_repeated_timestamps: int = 0
     warnings: list[str] = field(default_factory=list)
 
 
@@ -176,11 +177,11 @@ def build_ubfc_session(
 
     gt = ubfc.load_ground_truth(recording.ground_truth_path)
     if max_frames is not None and gt.n_samples > max_frames:
-        gt = ubfc.UbfcGroundTruth(
-            gt.t_s[:max_frames], gt.ppg[:max_frames], gt.hr_device_bpm[:max_frames]
-        )
+        gt = gt.head(max_frames)
     # Ground truth sample 0 and video frame 0 are the same instant [U]: put the reference on
     # the video's clock, which is the trace's clock.
+    if gt.repeated_timestamps:
+        warnings.append(f"gt_repeated_timestamps_repaired:{gt.repeated_timestamps}")
     origin_s = (source.first_t_ms or 0.0) / 1000.0
     gt_clock = gt.rebased(origin_s)
     delta = gt.n_samples - source.frames_read
@@ -236,6 +237,7 @@ def build_ubfc_session(
         reference_hr_mean_bpm=ref_mean,
         device_hr_mean_bpm=device_mean,
         reference_minus_device_bpm=ref_minus_device,
+        gt_repeated_timestamps=gt.repeated_timestamps,
         warnings=warnings,
     )
 
@@ -245,6 +247,7 @@ def build_ubfc_session(
             "reference_waveform_csv": f"{recording.session_id}/reference_waveform.csv",
             "device_hr_csv": f"{recording.session_id}/device_hr.csv",
             "face_loss_rate": report.face_loss_rate,
+            "gt_repeated_timestamps": report.gt_repeated_timestamps,
             "extraction_warnings": warnings,
         }
     )
