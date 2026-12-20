@@ -356,3 +356,93 @@ def test_real_ubfc_two_subjects_build_and_align():
     manifest = build_ubfc_manifest(raw, out, subjects=[r.subject_id for r in recs], max_frames=900)
     results = ac.check_manifest(manifest)
     assert all(abs(r.best_lag_s or 9) < 1.0 for r in results), [r.reasons for r in results]
+
+
+# ---- one video at a time ------------------------------------------------------------------- #
+
+
+def test_append_merges_sessions_and_delete_videos_removes_each_avi(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    out = tmp_path / "out"
+    for sid in ("subject3", "subject1"):
+        manifest = build_ubfc_manifest(
+            root,
+            out,
+            subjects=[sid],
+            roi_mode="full_frame",
+            source_factory=_factory(videos),
+            append=True,
+            delete_videos=True,
+        )
+    data = json.loads(manifest.read_text())
+    assert [s["session_id"] for s in data["sessions"]] == ["ubfc2_subject1", "ubfc2_subject3"]
+    rep = json.loads((out / "extraction_report.json").read_text())
+    assert rep["n_sessions"] == 2
+    assert not (root / "DATASET_2" / "subject1" / "vid.avi").exists()
+    assert (root / "DATASET_2" / "subject1" / "ground_truth.txt").exists()
+    assert (root / "DATASET_2" / "subject10" / "vid.avi").exists()  # not processed, kept
+
+
+def test_stream_downloads_extracts_and_deletes_one_video_at_a_time(raw_ubfc, tmp_path):
+    from learning.benchmarks import ubfc_stream as us
+
+    src_root, videos = raw_ubfc
+    remote = []
+    for sid in ("subject1", "subject3"):
+        for name in ("ground_truth.txt", "vid.avi"):
+            remote.append(us.RemoteFile(f"{sid}/{name}", f"DATASET_2/{sid}/{name}"))
+    remote.append(us.RemoteFile("readme", "DATASET_2/readme.txt"))
+    raw = tmp_path / "download" / "ubfc"  # the fixture's own files sit under tmp_path/raw
+    present: list[int] = []
+
+    def fetch(file_id, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((src_root / "DATASET_2" / file_id).read_bytes())
+        present.append(len(list(raw.rglob("*.avi"))))
+
+    kwargs = {"roi_mode": "full_frame", "source_factory": _factory(videos)}
+    manifest = us.stream_ubfc(
+        "folder",
+        raw,
+        tmp_path / "derived",
+        list_files=lambda _id: remote,
+        fetch=fetch,
+        min_free_bytes=0,
+        build_kwargs=kwargs,
+    )
+    assert [s["session_id"] for s in json.loads(manifest.read_text())["sessions"]] == [
+        "ubfc2_subject1",
+        "ubfc2_subject3",
+    ]
+    assert max(present) <= 1  # never more than one video on disk
+    assert not list(raw.rglob("*.avi"))
+
+    calls: list[str] = []
+    us.stream_ubfc(
+        "folder",
+        raw,
+        tmp_path / "derived",
+        list_files=lambda _id: remote,
+        fetch=lambda fid, dest: calls.append(fid),
+        min_free_bytes=0,
+        build_kwargs=kwargs,
+    )
+    assert calls == []  # finished subjects are skipped on a rerun
+
+
+def test_stream_stops_when_the_disk_is_nearly_full(tmp_path):
+    from learning.benchmarks import ubfc_stream as us
+
+    remote = [
+        us.RemoteFile("g", "DATASET_2/subject1/ground_truth.txt"),
+        us.RemoteFile("v", "DATASET_2/subject1/vid.avi"),
+    ]
+    with pytest.raises(RuntimeError, match="free"):
+        us.stream_ubfc(
+            "folder",
+            tmp_path / "raw",
+            tmp_path / "out",
+            list_files=lambda _id: remote,
+            fetch=lambda *_: None,
+            min_free_bytes=10**18,
+        )

@@ -4,7 +4,7 @@ Turns a public rPPG dataset into the eval kit's manifest and scores PranaScan on
 of the benchmark plan: UBFC-rPPG Dataset 2 (42 subjects, webcam, finger-PPG reference).
 
 **Data stays out of the repo.** Everything lives under `PRANASCAN_DATA_ROOT` (for example
-`~/rppg-data` with `raw/`, `derived/`, `runs/`). `build_manifest` refuses an output folder inside
+`~/rppg-data` with `raw/`, `derived/`, `runs/`). `build_manifest` and `ubfc_stream` refuse a folder inside
 the checkout, and `.gitignore` blocks `*.avi`, `*.mat`, `*.npy` and `rppg-data/`. UBFC has no
 licence text and is pinned `bench_only`: commit aggregate scorecards only, never traces,
 per-window CSVs or frames.
@@ -20,12 +20,17 @@ export PRANASCAN_DATA_ROOT=~/rppg-data
 python3.11 -m venv ~/.venvs/pranascan && ~/.venvs/pranascan/bin/pip install -r requirements.txt -r requirements-dev.txt
 python3.11 -m venv ~/.venvs/rppg-extract && ~/.venvs/rppg-extract/bin/pip install -r learning/benchmarks/requirements-extract.txt
 
-# 1. Put DATASET_2 from the UBFC page under $PRANASCAN_DATA_ROOT/raw/ubfc/
-#    (subjectN/vid.avi + subjectN/ground_truth.txt).
+# 1-2. Fetch and extract one video at a time straight from the UBFC Google Drive folder:
+#    download a subject, write its traces (a few hundred KB), delete its video, next.
+#    Peak disk is about one video; a rerun skips finished subjects. Needs gdown.
+~/.venvs/rppg-extract/bin/pip install "gdown>=5.2"
+~/.venvs/rppg-extract/bin/python -m learning.benchmarks.ubfc_stream \
+    --drive-folder-id <folder id from the UBFC page's Drive link> --subjects subject1,subject3
+~/.venvs/rppg-extract/bin/python -m learning.benchmarks.ubfc_stream --drive-folder-id <same id>
 
-# 2. Extract traces and references (MediaPipe runs once here). Try two subjects first.
-~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc --subjects subject1,subject3
-~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc
+#    Or, with DATASET_2 already on disk under $PRANASCAN_DATA_ROOT/raw/ubfc/
+#    (subjectN/vid.avi + subjectN/ground_truth.txt):
+~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc   # add --delete-videos to free space
 
 # 3. Check clocks: lag between the contact PPG and the face signal, flagged if over 1 s.
 ~/.venvs/pranascan/bin/python -m learning.benchmarks.align_check \
@@ -52,6 +57,7 @@ gates read "insufficient evidence" rather than pass.
 | File | Job |
 |---|---|
 | `adapters/ubfc.py` | Finds `subjectN/` folders; parses `ground_truth.txt` (row 1 PPG, row 2 oximeter HR, row 3 time in s); capture and reference metadata |
+| `ubfc_stream.py` | Lists the UBFC Drive folder and runs download, extract, delete per subject, so the whole dataset never sits on disk |
 | `build_manifest.py` | Per session: three patch traces plus a fused one, reference CSV on the video's clock, waveform and oximeter-HR CSVs, `extraction_report.json` (frames read, face loss, ground-truth length vs frames, reference vs oximeter HR) |
 | `align_check.py` | Lag between the production POS waveform and the contact PPG; reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
 | `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, and a per-subject error table |

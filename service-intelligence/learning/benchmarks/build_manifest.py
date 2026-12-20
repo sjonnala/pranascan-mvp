@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -268,9 +269,17 @@ def build_ubfc_manifest(
     face_box_detector: FaceBoxDetector | None = None,
     source_factory: SourceFactory | None = None,
     allow_in_repo: bool = False,
+    append: bool = False,
+    delete_videos: bool = False,
     log: Callable[[str], None] = lambda _msg: None,
 ) -> Path:
-    """Build ``manifest.json`` and ``extraction_report.json`` for UBFC-rPPG Dataset 2."""
+    """Build ``manifest.json`` and ``extraction_report.json`` for UBFC-rPPG Dataset 2.
+
+    ``append`` keeps sessions already in an existing manifest and replaces only the ones built
+    now, so a dataset can be processed one recording at a time. ``delete_videos`` removes each
+    ``.avi`` once its traces are written (``ground_truth.txt`` stays), so peak disk use is one
+    video rather than the whole dataset.
+    """
     out = Path(out_dir) if allow_in_repo else assert_outside_repo(out_dir)
     out = ensure_output_dir(out)
     recordings = ubfc.select_recordings(ubfc.discover_recordings(raw_dir), subjects)
@@ -289,10 +298,46 @@ def build_ubfc_manifest(
             source_factory=source_factory,
         )
         entries.append(entry)
-        reports.append(report)
+        reports.append(_json_safe(asdict(report)))
         if report.warnings:
             log(f"    warnings: {', '.join(report.warnings)}")
+        if delete_videos and "no_usable_frames" not in report.warnings:
+            rec.video_path.unlink(missing_ok=True)
+    return write_manifest(out, entries, reports, primary_patch, roi_mode, append=append)
+
+
+def _session_key(entry: dict[str, Any]) -> tuple[int, str]:
+    sid = str(entry["session_id"])
+    digits = "".join(ch for ch in sid if ch.isdigit())
+    return (int(digits) if digits else 10**9, sid)
+
+
+def write_manifest(
+    out: Path,
+    entries: list[dict[str, Any]],
+    reports: list[dict[str, Any]],
+    primary_patch: str,
+    roi_mode: str,
+    *,
+    append: bool = False,
+) -> Path:
+    """Write ``manifest.json`` and ``extraction_report.json``, merging by session id if asked."""
     manifest_path = out / "manifest.json"
+    report_path = out / "extraction_report.json"
+    if append and manifest_path.exists():
+        old = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if old.get("primary_patch", primary_patch) != primary_patch:
+            raise ValueError(
+                f"Existing manifest uses primary patch {old.get('primary_patch')!r}; "
+                f"rebuild it or pass --primary-patch {old.get('primary_patch')}."
+            )
+        new_ids = {e["session_id"] for e in entries}
+        entries = [e for e in old["sessions"] if e["session_id"] not in new_ids] + entries
+        if report_path.exists():
+            old_reports = json.loads(report_path.read_text(encoding="utf-8"))["sessions"]
+            reports = [r for r in old_reports if r["session_id"] not in new_ids] + reports
+    entries = sorted(entries, key=_session_key)
+    reports = sorted(reports, key=_session_key)
     write_json(
         manifest_path,
         {
@@ -303,12 +348,12 @@ def build_ubfc_manifest(
         },
     )
     write_json(
-        out / "extraction_report.json",
+        report_path,
         {
             "dataset_name": ubfc.DATASET_NAME,
             "n_sessions": len(reports),
-            "n_with_warnings": sum(bool(r.warnings) for r in reports),
-            "sessions": [_json_safe(asdict(r)) for r in reports],
+            "n_with_warnings": sum(bool(r["warnings"]) for r in reports),
+            "sessions": reports,
         },
     )
     return manifest_path
@@ -327,6 +372,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--primary-patch", choices=PRIMARY_CHOICES, default="forehead")
     parser.add_argument("--roi-mode", choices=("mediapipe", "full_frame"), default="mediapipe")
     parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument("--append", action="store_true", help="merge into an existing manifest")
+    parser.add_argument(
+        "--delete-videos", action="store_true", help="delete each .avi after its traces are written"
+    )
     return parser.parse_args(argv)
 
 
@@ -343,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         primary_patch=args.primary_patch,
         roi_mode=args.roi_mode,
         max_frames=args.max_frames,
+        append=args.append,
+        delete_videos=args.delete_videos,
         log=lambda msg: print(msg, flush=True),
     )
     print(f"Manifest: {manifest}")
