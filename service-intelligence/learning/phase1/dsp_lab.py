@@ -86,7 +86,11 @@ def run_pipeline_stages(frames: list[FrameSample]) -> PipelineStageArtifacts:
     regular_timestamps, regular_rgb, sample_rate_hz, flags = regularize_rgb_trace(frames)
     detrended_rgb = rppg_processor._detrend_linear(regular_rgb)
 
-    pos_bvp = rppg_processor._extract_pos_waveform(detrended_rgb)
+    # Windowed POS (PR #1) needs the raw, DC-bearing channels and the sample rate,
+    # matching rppg_processor; detrended_rgb is kept for the lab's plots.
+    pos_bvp = rppg_processor._detrend_linear(
+        rppg_processor._extract_pos_waveform(regular_rgb, sample_rate_hz)
+    )
     bvp_std = float(np.std(pos_bvp))
     if bvp_std < 1e-6:
         raise ValueError("flat_signal")
