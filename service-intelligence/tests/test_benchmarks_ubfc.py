@@ -1,0 +1,358 @@
+"""UBFC-rPPG adapter, manifest builder, lag check, toolbox scorer and report.
+
+Every test here runs on small synthetic files written in UBFC's formats. No UBFC data is read
+except by the ``dataset``-marked test at the end, which skips unless ``PRANASCAN_DATA_ROOT``
+points at a local copy.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from learning.benchmarks import align_check as ac
+from learning.benchmarks import assert_outside_repo, report
+from learning.benchmarks import toolbox_protocol as tp
+from learning.benchmarks.adapters import ubfc
+from learning.benchmarks.build_manifest import build_ubfc_manifest, fuse_patch_traces
+from learning.eval_kit import eval_runner as er
+from learning.eval_kit.estimators import build_estimators
+from learning.eval_kit.manifest import load_manifest
+from learning.phase1.frame_sources import ArrayFrameSource
+
+FS = 30.0
+
+
+def _pulse(duration_s: float, hr_start: float, hr_end: float, lag_s: float = 0.0, seed: int = 0):
+    """PPG-like wave with a drifting HR; ``lag_s`` delays it (value at t is the wave at t-lag)."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(0.0, duration_s, 1.0 / FS)
+    hr = np.linspace(hr_start, hr_end, t.size) + rng.normal(0, 1.5, t.size).cumsum() * 0.02
+    phase = 2 * math.pi * np.cumsum(hr / 60.0) / FS
+
+    def wave(ts: np.ndarray) -> np.ndarray:
+        ph = np.interp(ts, t, phase)
+        return np.sin(ph) + 0.35 * np.sin(2 * ph + 0.6)
+
+    return t, wave(t - lag_s), hr
+
+
+def _write_ground_truth(path: Path, t: np.ndarray, ppg: np.ndarray, hr: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [ppg, hr, t]
+    # UBFC writes scientific notation separated by runs of spaces [U]; mimic that.
+    path.write_text(
+        "\n".join("   ".join(f"{v:.7e}" for v in row) for row in rows) + "\n", encoding="utf-8"
+    )
+
+
+def _video(t: np.ndarray, pulse: np.ndarray, seed: int = 0, size: int = 48) -> np.ndarray:
+    """Frames whose mean RGB carries ``pulse`` with a skin-like signature, plus pixel noise."""
+    rng = np.random.default_rng(seed)
+    dc = np.array([170.0, 120.0, 95.0])
+    sig = np.array([0.33, 0.77, 0.53])
+    means = dc[None, :] - 1.2 * pulse[:, None] * sig[None, :]
+    frames = means[:, None, None, :] + rng.normal(0, 4.0, (t.size, size, size, 3))
+    return np.clip(np.rint(frames), 0, 255).astype(np.uint8)
+
+
+@pytest.fixture()
+def raw_ubfc(tmp_path):
+    """Three fake subjects under DATASET_2, plus a folder that must be skipped."""
+    root = tmp_path / "raw" / "ubfc"
+    videos: dict[str, np.ndarray] = {}
+    for i, (sid, hr0, hr1) in enumerate(
+        (("subject10", 70, 82), ("subject1", 64, 72), ("subject3", 88, 80))
+    ):
+        folder = root / "DATASET_2" / sid
+        t, ppg, hr = _pulse(40.0, hr0, hr1, seed=i)
+        _write_ground_truth(folder / ubfc.GROUND_TRUTH_FILE, t, ppg, hr)
+        (folder / "vid.avi").write_bytes(b"")  # placeholder; frames come from source_factory
+        # The camera sees the pulse ~0.2 s before the finger clip does.
+        _, face_pulse, _ = _pulse(40.0, hr0, hr1, lag_s=-0.2, seed=i)
+        videos[sid] = _video(t, face_pulse, seed=i)
+    (root / "DATASET_2" / "notes").mkdir()
+    (root / "DATASET_2" / "notes" / ubfc.GROUND_TRUTH_FILE).write_text("1 2\n3 4\n5 6\n")
+    return root, videos
+
+
+def _factory(videos):
+    def make(rec, max_frames):
+        video = videos[rec.subject_id]
+        if max_frames is not None:
+            video = video[:max_frames]
+        return ArrayFrameSource(video=video, fps=FS)
+
+    return make
+
+
+# ---- adapter ------------------------------------------------------------------------------ #
+
+
+def test_discover_orders_subjects_numerically_and_skips_folders_without_one_video(raw_ubfc):
+    root, _ = raw_ubfc
+    recs = ubfc.discover_recordings(root)
+    assert [r.subject_id for r in recs] == ["subject1", "subject3", "subject10"]
+    assert recs[0].session_id == "ubfc2_subject1"
+    assert [r.subject_id for r in ubfc.select_recordings(recs, ["3", "subject10"])] == [
+        "subject3",
+        "subject10",
+    ]
+    with pytest.raises(ValueError, match="not found"):
+        ubfc.select_recordings(recs, ["subject99"])
+
+
+def test_ground_truth_rows_are_ppg_hr_time(tmp_path):
+    t, ppg, hr = _pulse(20.0, 70, 70)
+    path = tmp_path / "ground_truth.txt"
+    _write_ground_truth(path, t, ppg, hr)
+    gt = ubfc.load_ground_truth(path)
+    assert gt.n_samples == t.size
+    np.testing.assert_allclose(gt.t_s, t, atol=1e-6)
+    np.testing.assert_allclose(gt.ppg, ppg, atol=1e-6)
+    assert gt.sample_rate_hz == pytest.approx(FS, rel=1e-3)
+    assert gt.rebased(2.0).t_s[0] == pytest.approx(2.0)
+
+
+def test_ground_truth_rejects_bad_files(tmp_path):
+    bad = tmp_path / "gt.txt"
+    bad.write_text("1 2 3\n4 5\n0 1 2\n")
+    with pytest.raises(ValueError, match="differ in length"):
+        ubfc.load_ground_truth(bad)
+    t = np.arange(20) / FS
+    t[5] = t[4]
+    _write_ground_truth(bad, t, np.zeros(20), np.zeros(20))
+    with pytest.raises(ValueError, match="increasing"):
+        ubfc.load_ground_truth(bad)
+    bad.write_text("1 2\n")
+    with pytest.raises(ValueError, match="3 rows"):
+        ubfc.load_ground_truth(bad)
+
+
+def test_manifest_metadata_passes_the_licence_guard(raw_ubfc):
+    from learning.phase1.dataset_model import session_v2_from_manifest
+
+    rec = ubfc.discover_recordings(raw_ubfc[0])[0]
+    entry = {"session_id": rec.session_id, "metadata": ubfc.manifest_metadata(rec)}
+    v2 = session_v2_from_manifest(entry, ubfc.DATASET_NAME)
+    assert v2.split == "bench_only" and not v2.commercial_training_allowed
+    assert v2.subject.fitzpatrick is None
+
+
+# ---- manifest builder --------------------------------------------------------------------- #
+
+
+def test_build_manifest_end_to_end_and_eval_kit_scores_it(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    out = tmp_path / "derived" / "ubfc"
+    manifest = build_ubfc_manifest(
+        root, out, roi_mode="full_frame", source_factory=_factory(videos)
+    )
+    data = json.loads(manifest.read_text())
+    assert [s["session_id"] for s in data["sessions"]] == [
+        "ubfc2_subject1",
+        "ubfc2_subject3",
+        "ubfc2_subject10",
+    ]
+    session_dir = out / "ubfc2_subject1"
+    for name in (
+        "trace_forehead.csv",
+        "trace_left_cheek.csv",
+        "trace_right_cheek.csv",
+        "trace_fused.csv",
+        "reference.csv",
+        "reference_waveform.csv",
+        "device_hr.csv",
+    ):
+        assert (session_dir / name).exists(), name
+
+    report_json = json.loads((out / "extraction_report.json").read_text())
+    first = report_json["sessions"][0]
+    assert first["frames_read"] == 1200 and first["face_loss_rate"] == 0.0
+    assert first["gt_minus_frames"] == 0
+    assert first["warnings"] == []
+    assert abs(first["reference_minus_device_bpm"]) < 2.0
+
+    sessions = load_manifest(manifest)
+    assert {s.dataset for s in sessions} == {"UBFC-rPPG"}
+    assert sessions[0].fitzpatrick is None and sessions[0].lighting == "indoor_mixed"
+    specs = build_estimators(["pos", "prod_pos"])
+    cfg = er.RunConfig(n_boot=10)
+    code, card = er.run(sessions, specs, "prod_pos", tmp_path / "run", cfg)
+    assert code == 1  # no skin-type labels: the fairness gates must fail closed
+    reasons = {c["gate"]: c["reason"] for c in card["release_gate"]["checks"]}
+    assert reasons["fitzpatrick_parity_gap_bpm"].startswith("insufficient_evidence")
+    mae = card["methods"]["prod_pos"]["session"]["metrics"]["mae"]["value"]
+    assert mae is not None and mae < 3.0
+
+    md = report.render(tmp_path / "run")
+    assert "| subject1 |" in md and "prod_pos" in md
+
+
+def test_face_loss_is_counted_and_reference_stays_on_the_video_clock(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    calls = {"n": 0}
+
+    def detector(frame):
+        calls["n"] += 1
+        if calls["n"] <= 60:  # no face in the first two seconds
+            return None
+        return (0, 0, frame.shape[1], frame.shape[0])
+
+    manifest = build_ubfc_manifest(
+        root,
+        tmp_path / "out",
+        subjects=["subject1"],
+        face_box_detector=detector,
+        source_factory=_factory(videos),
+    )
+    rep = json.loads((manifest.parent / "extraction_report.json").read_text())["sessions"][0]
+    assert rep["frames_read"] == 1200 and rep["frames_with_face"] == 1140
+    assert rep["face_loss_rate"] == pytest.approx(0.05)
+    with (manifest.parent / "ubfc2_subject1" / "reference.csv").open() as handle:
+        first = next(csv.DictReader(handle))
+    assert float(first["timestamp_ms"]) == pytest.approx(0.0)  # frame 0, not first face frame
+
+
+def test_max_frames_trims_video_and_ground_truth_together(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    manifest = build_ubfc_manifest(
+        root,
+        tmp_path / "out",
+        subjects=["1"],
+        roi_mode="full_frame",
+        max_frames=600,
+        source_factory=_factory(videos),
+    )
+    rep = json.loads((manifest.parent / "extraction_report.json").read_text())["sessions"][0]
+    assert rep["frames_read"] == 600 and rep["gt_samples"] == 600 and rep["warnings"] == []
+
+
+def test_build_refuses_an_output_folder_inside_the_repo(raw_ubfc):
+    inside = Path(__file__).resolve().parents[1] / "learning" / "benchmarks" / "data"
+    with pytest.raises(ValueError, match="inside the repository"):
+        assert_outside_repo(inside)
+    with pytest.raises(ValueError, match="inside the repository"):
+        build_ubfc_manifest(raw_ubfc[0], inside, roi_mode="full_frame")
+
+
+def test_fuse_patch_traces_uses_only_common_timestamps():
+    from app.services.rppg_processor import FrameSample
+
+    a = [FrameSample(0.0, 1, 2, 3), FrameSample(33.3, 3, 4, 5)]
+    b = [FrameSample(33.3, 5, 6, 7)]
+    fused = fuse_patch_traces({"a": a, "b": b})
+    assert len(fused) == 1 and fused[0].r_mean == pytest.approx(4.0)
+
+
+# ---- align check -------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("lag", [0.2, -0.4, 1.5])
+def test_estimate_lag_recovers_a_known_shift(lag):
+    t, face, _ = _pulse(40.0, 62, 90, seed=3)
+    _, ref, _ = _pulse(40.0, 62, 90, lag_s=lag, seed=3)
+    best, polarity, corr, _ = ac.estimate_lag(t, -face, t, ref, max_lag_s=3.0)
+    assert best == pytest.approx(lag, abs=1.5 / FS)
+    assert polarity == -1 and corr > 0.9
+
+
+def test_align_check_on_built_manifest_flags_nothing_and_filters(raw_ubfc, tmp_path):
+    root, videos = raw_ubfc
+    manifest = build_ubfc_manifest(
+        root, tmp_path / "out", roi_mode="full_frame", source_factory=_factory(videos)
+    )
+    results = ac.check_manifest(manifest)
+    assert [r.flagged for r in results] == [False, False, False], [r.reasons for r in results]
+    assert all(abs(r.best_lag_s - 0.2) < 0.15 for r in results)
+    # A session whose reference is 2 s late gets flagged and dropped from the filtered copy.
+    late = results[0].session_id
+    wave = manifest.parent / late / "reference_waveform.csv"
+    rows = list(csv.DictReader(wave.open()))
+    with wave.open("w", newline="") as handle:
+        w = csv.writer(handle)
+        w.writerow(["t_s", "ppg"])
+        for r in rows:
+            w.writerow([float(r["t_s"]) + 2.0, r["ppg"]])
+    results = ac.check_manifest(manifest)
+    assert results[0].flagged and "lag_over_limit" in results[0].reasons
+    kept = ac.write_filtered_manifest(manifest, results, tmp_path / "aligned.json")
+    assert kept == 2
+
+
+# ---- toolbox protocol --------------------------------------------------------------------- #
+
+
+def test_toolbox_detrend_matches_the_dense_formula():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=80).cumsum()
+    n = x.size
+    eye = np.identity(n)
+    d = np.zeros((n - 2, n))
+    for i in range(n - 2):
+        d[i, i : i + 3] = [1, -2, 1]
+    dense = (eye - np.linalg.inv(eye + 100.0**2 * d.T @ d)) @ x
+    np.testing.assert_allclose(tp.toolbox_detrend(x), dense, atol=1e-8)
+
+
+def test_toolbox_label_hr_finds_the_pulse_rate():
+    t, ppg, _ = _pulse(60.0, 75, 75)
+    assert tp.toolbox_label_hr(t, ppg) == pytest.approx(75.0, abs=1.0)
+
+
+def test_toolbox_metrics_use_the_toolbox_standard_errors():
+    pred, gt = [70.0, 82.0, 95.0, 60.0], [72.0, 80.0, 90.0, 61.0]
+    s = tp.toolbox_metrics(pred, gt)
+    e = np.array(pred) - np.array(gt)
+    assert s.mae == pytest.approx(np.mean(np.abs(e)))
+    assert s.mae_se == pytest.approx(np.std(np.abs(e)) / 2.0)
+    assert s.rmse_se == pytest.approx(math.sqrt(np.std(e**2) / 2.0))
+    r = np.corrcoef(pred, gt)[0, 1]
+    assert s.pearson_se == pytest.approx(math.sqrt((1 - r**2) / 2))
+
+
+def test_toolbox_compare_scores_abstaining_methods_twice(tmp_path):
+    path = tmp_path / "per_session.csv"
+    fields = ["session_id", "method", "hr_pred", "hr_raw", "level"]
+    with path.open("w", newline="") as handle:
+        w = csv.DictWriter(handle, fieldnames=fields)
+        w.writeheader()
+        for sid, p, raw in (("a", 70, 70), ("b", "", 99), ("c", 81, 81)):
+            w.writerow(
+                {
+                    "session_id": sid,
+                    "method": "prod_pos",
+                    "hr_pred": p,
+                    "hr_raw": raw,
+                    "level": "session",
+                }
+            )
+    rows = tp.compare(path, {"a": 72.0, "b": 90.0, "c": 80.0})
+    assert [r["scope"] for r in rows] == ["answered videos", "all videos, HR before abstaining"]
+    assert rows[0]["score"].n == 2 and rows[1]["score"].n == 3
+    md = tp.render_markdown(rows)
+    assert "toolbox Table 7" in md and "POS (unsupervised)" in md and "2 of 3" in md
+
+
+@pytest.mark.dataset
+def test_real_ubfc_two_subjects_build_and_align():
+    root = os.environ.get("PRANASCAN_DATA_ROOT")
+    raw = Path(root or "/nonexistent") / "raw" / "ubfc"
+    if not raw.is_dir():
+        pytest.skip("Set PRANASCAN_DATA_ROOT with raw/ubfc to run the UBFC data test.")
+    mp = pytest.importorskip("mediapipe")
+    if not hasattr(mp, "solutions"):
+        pytest.skip(
+            "Needs mediapipe with mp.solutions (see learning/benchmarks/requirements-extract.txt)."
+        )
+    out = Path(root) / "derived" / "ubfc_test"
+    recs = ubfc.discover_recordings(raw)[:2]
+    manifest = build_ubfc_manifest(raw, out, subjects=[r.subject_id for r in recs], max_frames=900)
+    results = ac.check_manifest(manifest)
+    assert all(abs(r.best_lag_s or 9) < 1.0 for r in results), [r.reasons for r in results]

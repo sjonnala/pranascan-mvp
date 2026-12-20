@@ -1,0 +1,67 @@
+# Public-dataset benchmarks
+
+Turns a public rPPG dataset into the eval kit's manifest and scores PranaScan on it. Weekend 1
+of the benchmark plan: UBFC-rPPG Dataset 2 (42 subjects, webcam, finger-PPG reference).
+
+**Data stays out of the repo.** Everything lives under `PRANASCAN_DATA_ROOT` (for example
+`~/rppg-data` with `raw/`, `derived/`, `runs/`). `build_manifest` refuses an output folder inside
+the checkout, and `.gitignore` blocks `*.avi`, `*.mat`, `*.npy` and `rppg-data/`. UBFC has no
+licence text and is pinned `bench_only`: commit aggregate scorecards only, never traces,
+per-window CSVs or frames.
+
+## Run UBFC-rPPG end to end
+
+```bash
+cd service-intelligence
+export PRANASCAN_DATA_ROOT=~/rppg-data
+
+# 0. Two environments: the service one (requirements.txt + requirements-dev.txt) for the eval
+#    kit, and a small one for MediaPipe extraction (see requirements-extract.txt for why).
+python3.11 -m venv ~/.venvs/pranascan && ~/.venvs/pranascan/bin/pip install -r requirements.txt -r requirements-dev.txt
+python3.11 -m venv ~/.venvs/rppg-extract && ~/.venvs/rppg-extract/bin/pip install -r learning/benchmarks/requirements-extract.txt
+
+# 1. Put DATASET_2 from the UBFC page under $PRANASCAN_DATA_ROOT/raw/ubfc/
+#    (subjectN/vid.avi + subjectN/ground_truth.txt).
+
+# 2. Extract traces and references (MediaPipe runs once here). Try two subjects first.
+~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc --subjects subject1,subject3
+~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc
+
+# 3. Check clocks: lag between the contact PPG and the face signal, flagged if over 1 s.
+~/.venvs/pranascan/bin/python -m learning.benchmarks.align_check \
+    --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest.json --write-filtered
+
+# 4. Score five methods plus the production path; gate on the production path.
+~/.venvs/pranascan/bin/python -m learning.eval_kit.eval_runner \
+    --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest_aligned.json \
+    --methods green,chrom,pos,ica,pbv_i30,prod_pos --candidate prod_pos \
+    --mae-max 5 --group-mae-max 5 --output-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
+
+# 5. Tables for the PR: PranaScan results, and the rPPG-Toolbox comparison.
+~/.venvs/pranascan/bin/python -m learning.benchmarks.report --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
+~/.venvs/pranascan/bin/python -m learning.benchmarks.toolbox_protocol \
+    --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest_aligned.json \
+    --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
+```
+
+The release gate exits 1 on UBFC by design: the dataset has no skin-type labels, so the parity
+gates read "insufficient evidence" rather than pass.
+
+## Files
+
+| File | Job |
+|---|---|
+| `adapters/ubfc.py` | Finds `subjectN/` folders; parses `ground_truth.txt` (row 1 PPG, row 2 oximeter HR, row 3 time in s); capture and reference metadata |
+| `build_manifest.py` | Per session: three patch traces plus a fused one, reference CSV on the video's clock, waveform and oximeter-HR CSVs, `extraction_report.json` (frames read, face loss, ground-truth length vs frames, reference vs oximeter HR) |
+| `align_check.py` | Lag between the production POS waveform and the contact PPG; reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
+| `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, and a per-subject error table |
+| `toolbox_protocol.py` | Scores PranaScan's session HR against the rPPG-Toolbox label HR (FFT of the detrended, band-passed PPG) with the toolbox's metric and standard-error formulas, next to the toolbox paper's Table 7 UBFC-rPPG rows |
+
+## Tests
+
+`tests/test_benchmarks_ubfc.py` runs on synthetic files in UBFC's formats. The one test marked
+`dataset` runs two real subjects and skips unless `PRANASCAN_DATA_ROOT/raw/ubfc` exists:
+
+```bash
+python -m pytest tests/test_benchmarks_ubfc.py -m dataset
+```

@@ -134,16 +134,26 @@ def load_reference_csv(path: Path, columns: dict[str, str]) -> ReferenceFn:
 
 
 def _strata_from_v2(v2: DatasetSessionV2 | None, dataset_name: str) -> dict[str, Any]:
+    """Strata from the validated metadata. Empty capture fields stay ``None`` so the caller can
+    fall back to top-level ``metadata`` keys (benchmark plan, eval-kit gap 8)."""
     if v2 is None:
         return {"subject_id": None, "fitzpatrick": None, "dataset": dataset_name}
+    device = v2.capture.device if v2.capture.device not in ("", "unknown") else None
     return {
         "subject_id": v2.subject.subject_id,
         "fitzpatrick": v2.subject.fitzpatrick,
-        "lighting": v2.capture.lighting or UNKNOWN,
-        "motion": v2.capture.motion or UNKNOWN,
-        "device": v2.capture.device or UNKNOWN,
+        "lighting": v2.capture.lighting or None,
+        "motion": v2.capture.motion or None,
+        "device": device,
         "dataset": v2.dataset,
     }
+
+
+def _stratum(strata: dict[str, Any], meta: dict[str, Any], key: str) -> str:
+    value = strata.get(key)
+    if value in (None, "", UNKNOWN):
+        value = meta.get(key)
+    return str(value) if value not in (None, "") else UNKNOWN
 
 
 def session_from_entry(entry: DatasetSession, dataset_name: str) -> EvalSession:
@@ -171,9 +181,9 @@ def session_from_entry(entry: DatasetSession, dataset_name: str) -> EvalSession:
         reference=reference,
         has_pulse=has_pulse,
         fitzpatrick=strata.get("fitzpatrick"),
-        lighting=str(strata.get("lighting", meta.get("lighting", UNKNOWN))),
-        motion=str(strata.get("motion", meta.get("motion", UNKNOWN))),
-        device=str(strata.get("device", meta.get("device", UNKNOWN))),
+        lighting=_stratum(strata, meta, "lighting"),
+        motion=_stratum(strata, meta, "motion"),
+        device=_stratum(strata, meta, "device"),
         dataset=str(strata.get("dataset") or dataset_name),
         extra={k: v for k, v in meta.items() if k in ("scenario", "preset", "seed")},
     )

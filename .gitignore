@@ -57,3 +57,10 @@ target/
 metro_clean.log
 metro_sim.log
 *.log
+
+# Public rPPG benchmark data (keep under PRANASCAN_DATA_ROOT, outside the repo; never commit)
+*.avi
+*.mat
+*.npy
+rppg-data/
+service-intelligence/learning/benchmarks/data/
