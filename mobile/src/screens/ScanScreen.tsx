@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { CameraCapture, CameraResult } from '../components/CameraCapture';
 import { QualityGate } from '../components/QualityGate';
+import { ScanDebugPanel } from '../components/ScanDebugPanel';
 import { VoiceCapture, VoiceResult } from '../components/VoiceCapture';
 import { PranaPulseReveal } from '../components/pranapulse/PranaPulseReveal';
 import { PranaPulseScaffold } from '../components/pranapulse/PranaPulseScaffold';
@@ -22,8 +23,10 @@ import { evaluateQuality, useQualityCheck } from '../hooks/useQualityCheck';
 import { useScan } from '../hooks/useScan';
 import { pranaPulseShadow, pranaPulseTheme, withAlpha } from '../theme/pranaPulse';
 import { QualityMetrics, ScanResultPayload, ScanType } from '../types';
+import { processFrames, RppgOnDeviceResult } from '../utils/rppgProcessor';
+import { DEV_BYPASS_AUTH as DEV_BYPASS } from '../config/devBypass';
 
-type ScanStep = 'mode_select' | 'creating_session' | 'camera' | 'voice' | 'submitting' | 'error';
+type ScanStep = 'mode_select' | 'creating_session' | 'camera' | 'voice' | 'submitting' | 'error' | 'debug';
 
 interface ScanScreenProps {
   onComplete: (sessionId: string) => void;
@@ -42,6 +45,7 @@ export function ScanScreen({
   const autoStartEnabled = Boolean(hideModeSelect && initialScanType);
   const [step, setStep] = useState<ScanStep>(autoStartEnabled ? 'creating_session' : 'mode_select');
   const [cameraResult, setCameraResult] = useState<CameraResult | null>(null);
+  const [rppgResult, setRppgResult] = useState<RppgOnDeviceResult | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [scanType, setScanType] = useState<ScanType>(initialScanType ?? 'standard');
   const [userHeightCmInput, setUserHeightCmInput] = useState('170');
@@ -51,6 +55,9 @@ export function ScanScreen({
   const { startScan, submitResults, error: scanError } = useScan();
   const { quality, updateMetrics, reset: resetQuality } = useQualityCheck();
   const compactLayout = screenWidth < 390;
+
+  // Scan duration in ms, used by the debug panel for display.
+  const scanDurationMs = scanType === 'deep_dive' ? 60_000 : 30_000;
 
   const parseDeepDiveHeight = useCallback((): number | null => {
     const parsed = Number.parseFloat(userHeightCmInput);
@@ -148,6 +155,22 @@ export function ScanScreen({
       setCameraResult(result);
       resetQuality();
 
+      // ── Dev bypass: show debug panel with on-device vitals math ──────────
+      if (DEV_BYPASS) {
+        const onDeviceVitals = processFrames(result.frame_data);
+        setRppgResult(onDeviceVitals);
+        try {
+          // Keep the debug screen mounted after the mock submit so validation
+          // exports can be saved from the phone before leaving the scan flow.
+          await submitResults(buildPayload(result));
+          setStep('debug');
+        } catch {
+          setStep('error');
+        }
+        return;
+      }
+      // ─────────────────────────────────────────────────────────────────────
+
       if (scanType === 'deep_dive') {
         await submitCapturedScan(result);
         return;
@@ -155,7 +178,7 @@ export function ScanScreen({
 
       setStep('voice');
     },
-    [resetQuality, scanType, submitCapturedScan]
+    [buildPayload, resetQuality, scanType, submitCapturedScan, submitResults]
   );
 
   const handleQualityUpdate = useCallback(
@@ -174,6 +197,29 @@ export function ScanScreen({
     },
     [cameraResult, submitCapturedScan]
   );
+
+  // ── Debug step: on-device vitals panel ────────────────────────────────────
+  if (step === 'debug' && cameraResult && rppgResult) {
+    return (
+      <PranaPulseScaffold activeTab="scan" profileLabel="D" scroll={false} showBottomNav={false}>
+        <View style={styles.captureScreen} testID="scan-debug-screen">
+          <ScanDebugPanel
+            sessionId={sessionId}
+            cameraResult={cameraResult}
+            rppgResult={rppgResult}
+            scanType={scanType}
+            scanDurationMs={scanDurationMs}
+            onRescan={() => {
+              setStep('mode_select');
+              setRppgResult(null);
+              setCameraResult(null);
+            }}
+          />
+        </View>
+      </PranaPulseScaffold>
+    );
+  }
+  // ─────────────────────────────────────────────────────────────────────────
 
   if (step === 'mode_select') {
     const deepDiveSelected = scanType === 'deep_dive';

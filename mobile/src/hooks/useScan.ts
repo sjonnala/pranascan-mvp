@@ -5,6 +5,14 @@
 import { useCallback, useState } from 'react';
 import { completeScanSession, createScanSession, getScanSession } from '../api/client';
 import { ScanResult, ScanResultPayload, ScanSessionWithResult, ScanType } from '../types';
+import { DEV_BYPASS_AUTH as DEV_BYPASS } from '../config/devBypass';
+
+// ── Dev bypass ──────────────────────────────────────────────────────────────
+// In a dev build (__DEV__) with EXPO_PUBLIC_DEV_BYPASS_AUTH=true, the API client serves mock responses
+// so the full scan flow completes on-device without a running backend. Keep
+// the console logs here for quick payload inspection during local testing.
+
+// ────────────────────────────────────────────────────────────────────────────
 
 interface ScanErrorDetail {
   message?: string;
@@ -41,7 +49,11 @@ export function useScan(): UseScanReturn {
   const startScan = useCallback(async (scanType: ScanType): Promise<string> => {
     setPhase('creating_session');
     setError(null);
+
     try {
+      if (DEV_BYPASS) {
+        console.log(`[DEV] startScan(${scanType})`);
+      }
       const session = await createScanSession(scanType);
       setSessionId(session.id);
       setPhase('camera');
@@ -64,7 +76,13 @@ export function useScan(): UseScanReturn {
       setError(null);
 
       try {
+        if (DEV_BYPASS) {
+          console.log('[DEV] submitResults payload:', JSON.stringify(payload, null, 2));
+        }
         const scanResult = await completeScanSession(sessionId, payload);
+        if (DEV_BYPASS) {
+          console.log('[DEV] synthetic result:', JSON.stringify(scanResult, null, 2));
+        }
         setResult(scanResult);
         setPhase('complete');
         return scanResult;

@@ -64,6 +64,9 @@ export interface CameraResult {
   frame_b_mean: number | null;
   /** Delivered FPS, jitter and timestamp provenance. Optional so existing callers compile. */
   capture_timing?: CaptureTimingMetadata;
+  capture_started_at: string;
+  capture_completed_at: string;
+  capture_duration_ms: number;
 }
 
 interface CameraCaptureProps {
@@ -359,6 +362,8 @@ export function CameraCapture({
     setIsScanning(false);
 
     const frames = [...frameDataRef.current];
+    const captureStartedAtMs = scanStartRef.current ?? Date.now();
+    const captureCompletedAtMs = Date.now();
     const aggregatedQuality = aggregateQualityMetrics(
       lightingHistoryRef.current,
       motionHistoryRef.current,
@@ -393,6 +398,9 @@ export function CameraCapture({
         frameClockRef.current,
         frames.map((frame) => frame.t_ms),
       ),
+      capture_started_at: new Date(captureStartedAtMs).toISOString(),
+      capture_completed_at: new Date(captureCompletedAtMs).toISOString(),
+      capture_duration_ms: Math.max(0, captureCompletedAtMs - captureStartedAtMs),
     });
   }, [onComplete, stopCountdown]);
 
