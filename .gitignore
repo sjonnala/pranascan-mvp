@@ -57,3 +57,20 @@ target/
 metro_clean.log
 metro_sim.log
 *.log
+
+# Expo prebuild output (regenerated from app.json via `expo prebuild`)
+mobile/ios/
+mobile/android/
+
+# Local scratch scripts
+/test_*.py
+service-intelligence/test_*.py
+
+# Research binaries / text extracts (the .md is the source of truth)
+docs/research/*.pdf
+docs/research/*.txt
+docs/learning/**/*.docx
+
+# Private chat logs and session archives
+archived_sessions/
+docs/meta/
