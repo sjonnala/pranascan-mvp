@@ -32,7 +32,8 @@ python3.11 -m venv ~/.venvs/rppg-extract && ~/.venvs/rppg-extract/bin/pip instal
 #    (subjectN/vid.avi + subjectN/ground_truth.txt):
 ~/.venvs/rppg-extract/bin/python -m learning.benchmarks.build_manifest ubfc   # add --delete-videos to free space
 
-# 3. Check clocks: lag between the contact PPG and the face signal, flagged if over 1 s.
+# 3. Check clocks: lag between the contact PPG and the face signal, flagged if the waveform
+#    lag and the windowed-HR lag both exceed 1 s.
 ~/.venvs/pranascan/bin/python -m learning.benchmarks.align_check \
     --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest.json --write-filtered
 
@@ -60,7 +61,7 @@ gates read "insufficient evidence" rather than pass.
 | `adapters/ubfc.py` | Finds `subjectN/` folders; parses `ground_truth.txt` (row 1 PPG, row 2 oximeter HR, row 3 time in s) and repairs repeated timestamps (see below); capture and reference metadata |
 | `ubfc_stream.py` | Lists the UBFC Drive folder and runs download, extract, delete per subject, so the whole dataset never sits on disk |
 | `build_manifest.py` | Per session: three patch traces plus a fused one, reference CSV on the video's clock, waveform and oximeter-HR CSVs, `extraction_report.json` (frames read, face loss, ground-truth length vs frames, reference vs oximeter HR) |
-| `align_check.py` | Lag between the production POS waveform and the contact PPG; reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
+| `align_check.py` | Lag between the production POS waveform and the contact PPG, checked against a windowed-HR lag that cannot alias to a neighbouring beat (`lag_over_limit` needs both past 1 s); reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
 | `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, a per-subject error table, and (with `--extraction-report`) the subjects whose timestamps were repaired |
 | `toolbox_protocol.py` | Scores PranaScan's session HR against the rPPG-Toolbox label HR (FFT of the detrended, band-passed PPG) with the toolbox's metric and standard-error formulas, next to the toolbox paper's Table 7 UBFC-rPPG rows |
 

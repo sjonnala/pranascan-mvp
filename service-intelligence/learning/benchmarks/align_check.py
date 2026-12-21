@@ -9,11 +9,27 @@ like a weak method. For every session in a manifest built by ``build_manifest`` 
   ``+-max_lag_s``. Positive means the reference is late. POS can come out inverted relative to
   a finger PPG, so the search uses ``|r|`` and reports the sign as ``polarity``.
 - ``corr_at_best`` and ``corr_at_zero``: Pearson r at that lag and at zero lag.
+- ``hr_lag_s``: a second, independent lag from heart rate rather than waveform shape. HR is
+  estimated in ``HR_WINDOW_S`` windows every ``HR_HOP_S`` (periodogram peak) for the BVP and
+  for the reference shifted by each lag in ``+-max_lag_s`` (``HR_LAG_STEP_S`` steps);
+  ``hr_lag_s`` is the shift with the lowest mean absolute HR difference (``hr_mae_at_lag_bpm``,
+  against ``hr_mae_at_zero_bpm`` unshifted). A windowed HR series has no per-beat structure,
+  so it cannot lock onto a neighbouring beat; it is coarser than the waveform lag.
+
+Why two lags: a pulse waveform repeats every beat, so the waveform cross-correlation has a
+peak every 0.4-1 s. When the face waveform matches the finger PPG poorly those peaks are of
+similar height and the global maximum can sit several beats away from the true lag (on
+UBFC-rPPG this put sessions 1.5-3 s off while their HR series lined up within 1 s).
 - ``reference_hr_bpm`` vs ``device_hr_bpm``: the HR the reference CSV says (from the PPG
   waveform) against the oximeter's own HR, where the dataset has one (UBFC row 2).
 
-A session is flagged when ``|best_lag_s| > flag_lag_s`` (default 1 s), when the best
-correlation is weak, or when the two reference HRs differ by more than ``flag_hr_delta_bpm``.
+A session is flagged ``lag_over_limit`` when both lags agree the offset is large:
+``|best_lag_s| > flag_lag_s`` (default 1 s) and ``|hr_lag_s| > flag_lag_s``; if ``hr_lag_s``
+cannot be measured (too short, too few windows), the waveform lag alone decides, as before.
+``lag_agreement`` records which of the two exceeded the limit (``both``, ``waveform_only``,
+``hr_only``, ``neither``, or ``waveform_only_hr_unmeasured``). A session is also flagged when
+the best correlation is weak, or when the two reference HRs differ by more than
+``flag_hr_delta_bpm``.
 Flagged sessions can be dropped into a filtered manifest with ``--write-filtered``; the plan is to
 keep them out of the bar until they are understood, not to hide them.
 
@@ -48,6 +64,11 @@ DEFAULT_MAX_LAG_S = 3.0
 DEFAULT_FLAG_LAG_S = 1.0
 DEFAULT_MIN_CORR = 0.3
 DEFAULT_FLAG_HR_DELTA_BPM = 5.0
+# Windowed-HR lag: window length, hop, lag step, and the fewest windows it needs.
+HR_WINDOW_S = 10.0
+HR_HOP_S = 0.5
+HR_LAG_STEP_S = 0.1
+HR_MIN_WINDOWS = 10
 
 
 @dataclass
@@ -62,6 +83,10 @@ class AlignResult:
     reference_minus_device_bpm: float | None
     flagged: bool
     reasons: str
+    hr_lag_s: float | None = None
+    hr_mae_at_lag_bpm: float | None = None
+    hr_mae_at_zero_bpm: float | None = None
+    lag_agreement: str = ""
 
 
 def _read_xy(path: Path, x_col: str, y_col: str) -> tuple[np.ndarray, np.ndarray]:
@@ -132,9 +157,79 @@ def estimate_lag(
     )
 
 
+def _window_hr_bpm(x: np.ndarray, fs: float, starts: np.ndarray, n_win: int) -> np.ndarray:
+    """Periodogram-peak HR (BPM, inside ``BAND_HZ``) of ``x[start : start + n_win]`` per start."""
+    taper = np.hanning(n_win)
+    nfft = max(4096, int(2 ** np.ceil(np.log2(n_win))))
+    out = np.empty(starts.size)
+    for i, start in enumerate(starts):
+        seg = signal.detrend(x[start : start + n_win]) * taper
+        f, p = signal.periodogram(seg, fs, nfft=nfft)
+        m = (f >= BAND_HZ[0]) & (f <= BAND_HZ[1])
+        out[i] = 60.0 * f[m][np.argmax(p[m])]
+    return out
+
+
+def windowed_hr_lag(
+    trace_t_s: np.ndarray,
+    trace_bvp: np.ndarray,
+    ref_t_s: np.ndarray,
+    ref_wave: np.ndarray,
+    *,
+    max_lag_s: float = DEFAULT_MAX_LAG_S,
+    grid_fs: float = GRID_FS,
+    window_s: float = HR_WINDOW_S,
+    hop_s: float = HR_HOP_S,
+    step_s: float = HR_LAG_STEP_S,
+) -> tuple[float | None, float | None, float | None]:
+    """``(hr_lag_s, MAE at that lag, MAE at zero)``: the reference shift that best matches the
+    windowed HR of the BVP. ``None`` values if there are fewer than ``HR_MIN_WINDOWS`` windows.
+
+    Windows start ``max_lag_s`` inside the overlap at both ends, so every shifted reference
+    window lies on real samples.
+    """
+    t0 = max(float(trace_t_s[0]), float(ref_t_s[0]))
+    t1 = min(float(trace_t_s[-1]), float(ref_t_s[-1]))
+    grid = np.arange(t0, t1, 1.0 / grid_fs)
+    n_win = int(round(window_s * grid_fs))
+    margin = int(np.ceil(max_lag_s * grid_fs))
+    starts = np.arange(margin, grid.size - margin - n_win, max(1, int(round(hop_s * grid_fs))))
+    if starts.size < HR_MIN_WINDOWS:
+        return None, None, None
+    bvp = _bandpass(np.interp(grid, trace_t_s, trace_bvp), grid_fs)
+    if not np.any(bvp):
+        return None, None, None
+    hr_bvp = _window_hr_bpm(bvp, grid_fs, starts, n_win)
+    n_step = int(round(max_lag_s / step_s))
+    lags = np.arange(-n_step, n_step + 1) * step_s
+    mae = np.empty(lags.size)
+    for i, lag in enumerate(lags):
+        ref = _bandpass(np.interp(grid + lag, ref_t_s, ref_wave), grid_fs)
+        mae[i] = float(np.mean(np.abs(hr_bvp - _window_hr_bpm(ref, grid_fs, starts, n_win))))
+    best = int(np.argmin(mae))
+    return round(float(lags[best]), 4), round(float(mae[best]), 3), round(float(mae[n_step]), 3)
+
+
 def _mean_or_none(x: np.ndarray, lo: float = 30.0, hi: float = 220.0) -> float | None:
     x = x[np.isfinite(x) & (x >= lo) & (x <= hi)]
     return round(float(np.mean(x)), 3) if x.size else None
+
+
+def lag_agreement(waveform_lag_s: float | None, hr_lag_s: float | None, flag_lag_s: float) -> str:
+    """Which lag estimates exceed ``flag_lag_s``; ``lag_over_limit`` needs ``both`` (or the
+    waveform alone when the HR lag could not be measured)."""
+    if waveform_lag_s is None:
+        return ""
+    wave_over = abs(waveform_lag_s) > flag_lag_s
+    if hr_lag_s is None:
+        return "waveform_only_hr_unmeasured" if wave_over else "neither"
+    hr_over = abs(hr_lag_s) > flag_lag_s
+    return {
+        (True, True): "both",
+        (True, False): "waveform_only",
+        (False, True): "hr_only",
+        (False, False): "neither",
+    }[(wave_over, hr_over)]
 
 
 def check_session(
@@ -151,6 +246,7 @@ def check_session(
 ) -> AlignResult:
     reasons: list[str] = []
     lag = corr = corr0 = None
+    hr_lag = hr_mae = hr_mae0 = None
     polarity = 1
     try:
         bvp = extract_bvp(list(frames))
@@ -158,12 +254,16 @@ def check_session(
         lag, polarity, corr, corr0 = estimate_lag(
             bvp.timestamps_s, bvp.bvp, ref_t, ref_w, max_lag_s=max_lag_s
         )
+        hr_lag, hr_mae, hr_mae0 = windowed_hr_lag(
+            bvp.timestamps_s, bvp.bvp, ref_t, ref_w, max_lag_s=max_lag_s
+        )
     except ValueError as exc:
         reasons.append(f"no_bvp:{exc}")
+    agreement = lag_agreement(lag, hr_lag, flag_lag_s)
     if lag is None:
         reasons.append("lag_not_measured")
     else:
-        if abs(lag) > flag_lag_s:
+        if agreement in ("both", "waveform_only_hr_unmeasured"):
             reasons.append("lag_over_limit")
         if corr is not None and corr < min_corr:
             reasons.append("weak_correlation")
@@ -190,6 +290,10 @@ def check_session(
         reference_minus_device_bpm=delta,
         flagged=bool(reasons),
         reasons=";".join(reasons),
+        hr_lag_s=hr_lag,
+        hr_mae_at_lag_bpm=hr_mae,
+        hr_mae_at_zero_bpm=hr_mae0,
+        lag_agreement=agreement,
     )
 
 

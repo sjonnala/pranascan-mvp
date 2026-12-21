@@ -30,10 +30,18 @@ FS = 30.0
 
 
 def _pulse(duration_s: float, hr_start: float, hr_end: float, lag_s: float = 0.0, seed: int = 0):
-    """PPG-like wave with a drifting HR; ``lag_s`` delays it (value at t is the wave at t-lag)."""
+    """PPG-like wave with a drifting HR; ``lag_s`` delays it (value at t is the wave at t-lag).
+
+    The HR has realistic structure: a linear drift, respiratory sinus arrhythmia (about 3 BPM at
+    0.27 Hz) and slower band-limited variability, as real heart rates do. ``align_check``'s
+    windowed-HR lag relies on that variability.
+    """
     rng = np.random.default_rng(seed)
     t = np.arange(0.0, duration_s, 1.0 / FS)
-    hr = np.linspace(hr_start, hr_end, t.size) + rng.normal(0, 1.5, t.size).cumsum() * 0.02
+    slow = np.convolve(rng.normal(0, 1.0, t.size), np.hanning(int(6 * FS)), mode="same")
+    slow *= 2.0 / (np.std(slow) or 1.0)
+    rsa = 3.0 * np.sin(2 * math.pi * 0.27 * t + rng.uniform(0, 2 * math.pi))
+    hr = np.linspace(hr_start, hr_end, t.size) + rsa + slow
     phase = 2 * math.pi * np.cumsum(hr / 60.0) / FS
 
     def wave(ts: np.ndarray) -> np.ndarray:
@@ -349,6 +357,138 @@ def test_estimate_lag_recovers_a_known_shift(lag):
     best, polarity, corr, _ = ac.estimate_lag(t, -face, t, ref, max_lag_s=3.0)
     assert best == pytest.approx(lag, abs=1.5 / FS)
     assert polarity == -1 and corr > 0.9
+
+
+def _periodic_pulse(lag_s: float, seed: int, noise_amp: float = 1.6, duration_s: float = 60.0):
+    """A strongly periodic pulse (72 BPM mean) whose HR breathes (3 BPM at 0.25 Hz) and drifts
+    (4 BPM at 0.04 Hz). Returns ``t``, a face-like signal (inverted, plus in-band coloured noise
+    so its shape matches the finger PPG poorly) and the finger reference delayed by ``lag_s``."""
+    from scipy import signal as sps
+
+    rng = np.random.default_rng(seed)
+    t = np.arange(0.0, duration_s, 1.0 / FS)
+    bpm = 72.0 + 3.0 * np.sin(2 * math.pi * 0.25 * t) + 4.0 * np.sin(2 * math.pi * 0.04 * t + 1.0)
+    phase = 2 * math.pi * np.cumsum(bpm / 60.0) / FS
+
+    def wave(ts):
+        ph = np.interp(ts, t, phase)
+        return np.sin(ph) + 0.35 * np.sin(2 * ph + 0.6)
+
+    sos = sps.butter(2, [0.8 / (FS / 2), 3.0 / (FS / 2)], "band", output="sos")
+    noise = sps.sosfiltfilt(sos, rng.normal(0, 1, t.size))
+    return t, -wave(t) + noise_amp * noise / noise.std(), wave(t - lag_s)
+
+
+def test_waveform_lag_aliases_on_a_periodic_pulse_but_the_flag_needs_hr_agreement(
+    monkeypatch, tmp_path
+):
+    # True lag 0.2 s; beat ~0.83 s. The waveform cross-correlation peaks a beat away (past 1 s),
+    # which alone would flag the session; the windowed HR lag finds 0.2 s, so it is not flagged.
+    t, face, ref = _periodic_pulse(0.2, seed=97)
+    wave_lag = ac.estimate_lag(t, face, t, ref, max_lag_s=3.0)[0]
+    assert wave_lag == pytest.approx(1.033, abs=0.04)  # aliased: 0.2 + one beat
+    hr_lag, mae, mae0 = ac.windowed_hr_lag(t, face, t, ref, max_lag_s=3.0)
+    assert hr_lag == pytest.approx(0.2, abs=0.15)
+    assert mae <= mae0
+    assert ac.lag_agreement(wave_lag, hr_lag, 1.0) == "waveform_only"
+
+    r = _check_on_signals(monkeypatch, tmp_path, t, face, ref)
+    assert "lag_over_limit" not in r.reasons
+    assert r.lag_agreement == "waveform_only" and r.best_lag_s > 1.0
+
+
+def test_a_real_offset_is_still_flagged(monkeypatch, tmp_path):
+    t, face, _ = _pulse(60.0, 70, 80, seed=3)
+    _, ref, _ = _pulse(60.0, 70, 80, lag_s=2.0, seed=3)
+    r = _check_on_signals(monkeypatch, tmp_path, t, -face, ref)
+    assert r.best_lag_s == pytest.approx(2.0, abs=0.05)
+    assert r.hr_lag_s == pytest.approx(2.0, abs=0.15)
+    assert r.lag_agreement == "both" and "lag_over_limit" in r.reasons
+
+
+@pytest.mark.parametrize("lag", [-1.5, 0.3, 2.0])
+def test_windowed_hr_lag_recovers_a_known_shift(lag):
+    t, face, _ = _pulse(60.0, 70, 80, seed=3)
+    _, ref, _ = _pulse(60.0, 70, 80, lag_s=lag, seed=3)
+    hr_lag, mae, mae0 = ac.windowed_hr_lag(t, -face, t, ref, max_lag_s=3.0)
+    assert hr_lag == pytest.approx(lag, abs=0.15)
+    assert mae < mae0 or lag == pytest.approx(0.0)
+
+
+def test_windowed_hr_lag_needs_enough_windows():
+    t, face, _ = _pulse(60.0, 70, 80, seed=3)
+    assert ac.windowed_hr_lag(t[:400], face[:400], t[:400], face[:400]) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "wave_lag, hr_lag, expected",
+    [
+        (1.5, 1.4, "both"),
+        (1.5, 0.2, "waveform_only"),
+        (0.2, 1.5, "hr_only"),
+        (0.2, 0.1, "neither"),
+        (1.5, None, "waveform_only_hr_unmeasured"),
+        (0.2, None, "neither"),
+        (None, 0.2, ""),
+    ],
+)
+def test_lag_agreement(wave_lag, hr_lag, expected):
+    assert ac.lag_agreement(wave_lag, hr_lag, 1.0) == expected
+
+
+@pytest.mark.parametrize(
+    "wave_lag, hr_lag, ref_hr, expected",
+    [
+        (1.2, 1.3, 80.0, "lag_over_limit"),  # 1 s limit unchanged when both agree
+        (1.2, 0.2, 80.0, ""),
+        (1.2, None, 80.0, "lag_over_limit"),  # HR lag unmeasurable: waveform alone, as before
+        (0.9, 1.5, 80.0, ""),
+        (0.2, 0.2, 86.0, "reference_vs_device_hr"),  # > 5 BPM, unchanged
+    ],
+)
+def test_check_session_flag_rule(monkeypatch, tmp_path, wave_lag, hr_lag, ref_hr, expected):
+    monkeypatch.setattr(ac, "estimate_lag", lambda *a, **k: (wave_lag, -1, 0.7, 0.5))
+    monkeypatch.setattr(ac, "windowed_hr_lag", lambda *a, **k: (hr_lag, 1.0, 1.2))
+    monkeypatch.setattr(ac, "extract_bvp", lambda frames: _FakeBvp([], []))
+    wave = tmp_path / "reference_waveform.csv"
+    wave.write_text("t_s,ppg\n0,0\n")
+    ref = tmp_path / "reference.csv"
+    ref.write_text(f"timestamp_ms,hr_bpm\n0,{ref_hr}\n")
+    dev = tmp_path / "device_hr.csv"
+    dev.write_text("t_s,hr_bpm\n0,80\n")
+    r = ac.check_session("s", [], wave, ref, dev)
+    assert r.reasons == expected and r.flagged == bool(expected)
+    assert r.hr_lag_s == hr_lag
+
+
+def test_align_check_csv_has_the_hr_lag_columns(tmp_path):
+    r = ac.AlignResult(
+        "s", 1.2, -1, 0.7, 0.5, 80.0, 80.0, 0.0, False, "", 0.2, 1.0, 1.1, "waveform_only"
+    )
+    out = tmp_path / "align_check.csv"
+    ac.write_results(out, [r])
+    row = next(csv.DictReader(out.open()))
+    assert (row["hr_lag_s"], row["hr_mae_at_lag_bpm"], row["lag_agreement"]) == (
+        "0.2",
+        "1.0",
+        "waveform_only",
+    )
+
+
+class _FakeBvp:
+    def __init__(self, t, bvp):
+        self.timestamps_s, self.bvp = np.asarray(t), np.asarray(bvp)
+
+
+def _check_on_signals(monkeypatch, folder, t, face, ref):
+    """Run ``check_session`` with ``face`` standing in for the production BVP."""
+    monkeypatch.setattr(ac, "extract_bvp", lambda frames: _FakeBvp(t, face))
+    wave = folder / "reference_waveform.csv"
+    with wave.open("w", newline="") as handle:
+        w = csv.writer(handle)
+        w.writerow(["t_s", "ppg"])
+        w.writerows(zip(t.tolist(), ref.tolist(), strict=True))
+    return ac.check_session("s", [], wave)
 
 
 def test_align_check_on_built_manifest_flags_nothing_and_filters(raw_ubfc, tmp_path):
