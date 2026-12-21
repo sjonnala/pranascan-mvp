@@ -123,7 +123,17 @@ def _row(method, scope, mae, n=42):
     return {"method": method, "scope": scope, "mae": mae, "mae_se": 0.5, "n": n}
 
 
-@pytest.mark.parametrize("pos_tb_mae, verdict", [(2.74, "beats"), (3.50, "does not beat")])
+@pytest.mark.parametrize(
+    "pos_tb_mae, verdict",
+    [
+        (
+            3.21,
+            "**pos_tb (3.21 BPM) and prod_pos (3.26 BPM) are level (gap inside the standard errors)**",
+        ),
+        (2.50, "**pos_tb (2.50 BPM) beats prod_pos (3.26 BPM)**"),
+        (4.00, "**pos_tb (4.00 BPM) does not beat prod_pos (3.26 BPM)**"),
+    ],
+)
 def test_paired_table_and_pos_tb_verdict(pos_tb_mae, verdict):
     rows = [
         _row("green_tb", "all videos", 16.7),
@@ -136,23 +146,17 @@ def test_paired_table_and_pos_tb_verdict(pos_tb_mae, verdict):
     md = tp.render_paired(rows)
     assert "| GREEN | 19.73 ± 3.75 | 16.70 ± 0.50 (`green_tb`) | 27.70 ± 0.50 (`green`) |" in md
     assert "| ICA | 16.00 ± 3.09 | – (`ica_tb`) | – (`ica`) |" in md
-    assert f"**pos_tb ({pos_tb_mae:.2f} BPM) {verdict} prod_pos (3.26 BPM)**" in md
-    assert ("the two are level" in md) == (abs(pos_tb_mae - 3.26) < 0.5)
-
-
-def test_verdict_says_level_when_the_gap_is_inside_the_standard_errors():
-    rows = [_row("pos_tb", "all videos", 3.21), _row("prod_pos", "all videos", 3.26)]
-    md = tp.render_paired(rows)
-    assert "beats prod_pos (3.26 BPM)" in md and "The gap (0.05 BPM)" in md
-    assert "the two are level" in md
+    assert verdict in md
+    assert ("outside the standard errors" in md) == (abs(pos_tb_mae - 3.26) >= 0.5)
 
 
 def test_results_md_gets_the_pairing_and_the_follow_up(tmp_path):
     comparison = tmp_path / "toolbox_comparison.json"
     paired = tp.render_paired(
-        [_row("pos_tb", "all videos", 2.74), _row("prod_pos", "all videos", 3.26)]
+        [_row("pos_tb", "all videos", 3.21), _row("prod_pos", "all videos", 3.26)]
     )
     comparison.write_text(json.dumps({"rows": [], "paired_markdown": paired}))
     md = report.render_toolbox(comparison)
-    assert "pos_tb (2.74 BPM) beats prod_pos (3.26 BPM)" in md
+    assert "pos_tb (3.21 BPM) and prod_pos (3.26 BPM) are level" in md
+    assert "beats prod_pos" not in md
     assert "### Follow-up" in md and "17 of 42" in md

@@ -409,20 +409,22 @@ def render_paired(rows: Sequence[dict[str, Any]]) -> str:
     pos_tb = _find(rows, "pos_tb", "all videos")
     if prod is not None and pos_tb is not None and None not in (prod["mae"], pos_tb["mae"]):
         diff = prod["mae"] - pos_tb["mae"]
-        verdict = "beats" if diff > 0 else "does not beat"
         ses = [x for x in (pos_tb.get("mae_se"), prod.get("mae_se")) if x is not None]
         within = bool(ses) and abs(diff) < max(ses)
+        a, b = f"pos_tb ({pos_tb['mae']:.2f} BPM)", f"prod_pos ({prod['mae']:.2f} BPM)"
+        if within:
+            head = f"**{a} and {b} are level (gap inside the standard errors)**"
+            tail = (
+                f"The gap is {abs(diff):.2f} BPM; the standard errors are "
+                f"± {pos_tb['mae_se']:.2f} and ± {prod['mae_se']:.2f}."
+            )
+        else:
+            head = f"**{a} {'beats' if diff > 0 else 'does not beat'} {b}**"
+            tail = f"The gap is {abs(diff):.2f} BPM, outside the standard errors."
         lines += [
             "",
-            f"**pos_tb ({pos_tb['mae']:.2f} BPM) {verdict} prod_pos ({prod['mae']:.2f} BPM)** "
-            f"on the toolbox protocol over the same {pos_tb['n']} videos (prod_pos scored on "
-            "the HR it gives before abstaining). "
-            + (
-                f"The gap ({abs(diff):.2f} BPM) is smaller than the standard errors "
-                f"(± {pos_tb['mae_se']:.2f}, ± {prod['mae_se']:.2f}), so the two are level."
-                if within
-                else f"The gap is {abs(diff):.2f} BPM."
-            ),
+            f"{head} on the toolbox protocol over the same {pos_tb['n']} videos (prod_pos scored "
+            f"on the HR it gives before abstaining). {tail}",
         ]
     return "\n".join(lines) + "\n"
 
