@@ -197,9 +197,11 @@ PUBLISHED_UBFC: tuple[dict[str, Any], ...] = (
 PROTOCOL_DIFFERENCES: tuple[str, ...] = (
     "Label HR is the same as the toolbox's (FFT peak of the detrended, 0.75-2.5 Hz band-passed "
     "contact PPG over the whole video).",
-    "Predicted HR comes from each PranaScan method's own whole-session estimate, not from an "
-    "FFT of its waveform: production process_frames and the classical baselines use peak "
-    "intervals, pbv_i30 its own spectral rule.",
+    "Predicted HR comes from each PranaScan method's own whole-session estimate: production "
+    "process_frames and the classical baselines (green, ica, chrom, pos) use peak intervals, "
+    "pbv_i30 its own spectral rule. The *_tb rows are ports of the toolbox's own GREEN, "
+    "ICA_POH, CHROME_DEHAAN and POS_WANG with its FFT HR (eval_kit.toolbox_baselines, checked "
+    "against the toolbox code), so for them only the ROI and input trace differ.",
     "ROI: PranaScan averages one MediaPipe face-mesh patch (forehead by default; cheeks and a "
     "fused trace are also extracted). The toolbox averages a Haar-cascade face box enlarged "
     "1.5x and resized to 72x72, detected once on the first frame.",
@@ -361,6 +363,70 @@ def compare(per_session_csv: str | Path, labels: dict[str, float]) -> list[dict[
     return rows
 
 
+#: Table 7 method -> (toolbox port, PranaScan production-path baseline).
+PAIRED: tuple[tuple[str, str, str], ...] = (
+    ("GREEN", "green_tb", "green"),
+    ("ICA", "ica_tb", "ica"),
+    ("CHROM", "chrom_tb", "chrom"),
+    ("POS", "pos_tb", "pos"),
+)
+
+
+def _find(rows: Sequence[dict[str, Any]], method: str, *scopes: str) -> dict[str, Any] | None:
+    for scope in scopes:
+        for r in rows:
+            if r["method"] == method and r["scope"] == scope:
+                return r
+    return None
+
+
+def _cell(r: dict[str, Any] | None) -> str:
+    if r is None or r.get("mae") is None:
+        return "–"
+    se = r.get("mae_se")
+    return _pm(r["mae"], se if se is not None else float("nan"))
+
+
+def render_paired(rows: Sequence[dict[str, Any]]) -> str:
+    """Table 7's unsupervised methods next to their ports (``*_tb``) and PranaScan's own
+    baselines, plus how ``pos_tb`` compares with ``prod_pos``. ``rows`` as in the JSON."""
+    published = {p["method"]: p for p in PUBLISHED_UBFC if p["train"] == "none"}
+    lines = [
+        "### Toolbox methods on PranaScan traces, next to Table 7 (MAE ± SE, BPM)",
+        "",
+        "| Method | Table 7 (toolbox ROI) | Toolbox port on PranaScan trace (`*_tb`) | "
+        "PranaScan production-path baseline |",
+        "|---|---|---|---|",
+    ]
+    for name, tb, own in PAIRED:
+        tb_row = _find(rows, tb, "all videos")
+        lines.append(
+            f"| {name} | {_pm(*published[name]['mae'])} | "
+            f"{_cell(tb_row)} (`{tb}`) | {_cell(_find(rows, own, 'all videos'))} (`{own}`) |"
+        )
+    prod = _find(rows, "prod_pos", "all videos, HR before abstaining", "all videos")
+    lines.append(f"| prod_pos (shipping path) | – | – | {_cell(prod)} (`prod_pos`, all videos) |")
+    pos_tb = _find(rows, "pos_tb", "all videos")
+    if prod is not None and pos_tb is not None and None not in (prod["mae"], pos_tb["mae"]):
+        diff = prod["mae"] - pos_tb["mae"]
+        verdict = "beats" if diff > 0 else "does not beat"
+        ses = [x for x in (pos_tb.get("mae_se"), prod.get("mae_se")) if x is not None]
+        within = bool(ses) and abs(diff) < max(ses)
+        lines += [
+            "",
+            f"**pos_tb ({pos_tb['mae']:.2f} BPM) {verdict} prod_pos ({prod['mae']:.2f} BPM)** "
+            f"on the toolbox protocol over the same {pos_tb['n']} videos (prod_pos scored on "
+            "the HR it gives before abstaining). "
+            + (
+                f"The gap ({abs(diff):.2f} BPM) is smaller than the standard errors "
+                f"(± {pos_tb['mae_se']:.2f}, ± {prod['mae_se']:.2f}), so the two are level."
+                if within
+                else f"The gap is {abs(diff):.2f} BPM."
+            ),
+        ]
+    return "\n".join(lines) + "\n"
+
+
 def _pm(v: float, se: float, nd: int = 2) -> str:
     if not math.isfinite(v):
         return "–"
@@ -388,6 +454,7 @@ def render_markdown(rows: Sequence[dict[str, Any]], dataset_note: str = "") -> s
             f"{_pm(*p['rmse'])} | {_pm(*p['mape'])} | {_pm(*p['pearson'])} |"
         )
     lines += ["", f"Published rows: {CITATION}. ± is the toolbox's standard error.", ""]
+    lines += [render_paired(_score_json(rows))]
     if dataset_note:
         lines += [dataset_note, ""]
     lines += ["Protocol differences:", ""]
@@ -419,7 +486,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     md = render_markdown(rows)
     (args.run_dir / "toolbox_comparison.md").write_text(md, encoding="utf-8")
     (args.run_dir / "toolbox_comparison.json").write_text(
-        json.dumps({"citation": CITATION, "rows": _score_json(rows)}, indent=2) + "\n",
+        json.dumps(
+            {
+                "citation": CITATION,
+                "rows": _score_json(rows),
+                "paired_markdown": render_paired(_score_json(rows)),
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
     print(md)

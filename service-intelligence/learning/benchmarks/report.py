@@ -5,6 +5,10 @@ Reads an ``eval_runner`` output folder (``per_session.csv`` and ``per_window.csv
 abstention rate (share of items with a reference that got no answer), then one row per subject
 at session level with the reference HR and each method's error (``abst`` where it abstained).
 
+With ``--toolbox-comparison`` (``toolbox_protocol``'s JSON, so run that first) it adds the
+toolbox methods next to Table 7, how ``pos_tb`` compares with ``prod_pos``, and the follow-up on
+the production frequency picker.
+
 With ``--extraction-report`` it also lists every session whose ``ground_truth.txt`` had
 repeated timestamps that ``build_manifest`` repaired, with the count per subject.
 
@@ -104,7 +108,36 @@ def render_repairs(extraction_report: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render(run_dir: Path, title: str = "UBFC-rPPG", extraction_report: Path | None = None) -> str:
+FOLLOW_UP = """### Follow-up (separate issue, not fixed here): half-rate lock in the production frequency picker
+
+`app.services.rppg_processor._dominant_frequency` (sub-harmonic summation over 0.7-4 Hz) sets
+the peak spacing that `process_frames` and the eval kit's classical baselines (`green`, `ica`,
+`chrom`, `pos`) use to count beats. On a noisy signal it can pick half the heart rate; the
+minimum peak spacing (0.65 of that period) then skips every other beat and the HR comes out
+halved. Measured on UBFC-rPPG (all 42 videos, forehead green trace, against the toolbox label):
+the picker chose a frequency below 0.6x the label in **17 of 42** videos (14 of them at
+0.4-0.6x), against 10 of 42 for a plain periodogram peak over the same band. This is most of why
+`green` and `ica` score about 27 BPM here, while the toolbox's own GREEN and ICA score 15 and 7
+on the same traces (`green_tb`, `ica_tb`; 19.7 and 16.0 in Table 7).
+
+On the POS waveform the shipping path uses, no UBFC video fell below 0.6x, so `prod_pos` is not
+affected here; the weakness matters for low-SNR captures. It needs its own issue (for example,
+only prefer a sub-harmonic when it carries real power of its own) and its own validation on
+the production test set.
+"""
+
+
+def render_toolbox(toolbox_comparison: Path) -> str:
+    data = json.loads(toolbox_comparison.read_text(encoding="utf-8"))
+    return data["paired_markdown"] + "\n" + FOLLOW_UP
+
+
+def render(
+    run_dir: Path,
+    title: str = "UBFC-rPPG",
+    extraction_report: Path | None = None,
+    toolbox_comparison: Path | None = None,
+) -> str:
     sessions = _read(run_dir / "per_session.csv")
     windows_path = run_dir / "per_window.csv"
     windows = _read(windows_path) if windows_path.exists() else []
@@ -149,6 +182,8 @@ def render(run_dir: Path, title: str = "UBFC-rPPG", extraction_report: Path | No
             errs.append("abst" if not math.isfinite(pred) else f"{pred - ref:+.1f}")
         lines.append(f"| {subject} | {_f(ref, 1)} | " + " | ".join(errs) + " |")
     md = "\n".join(lines) + "\n"
+    if toolbox_comparison is not None:
+        md += "\n" + render_toolbox(toolbox_comparison)
     if extraction_report is not None:
         md += "\n" + render_repairs(extraction_report)
     return md
@@ -164,8 +199,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="build_manifest's extraction_report.json; adds the timestamp-repair table",
     )
+    parser.add_argument(
+        "--toolbox-comparison",
+        type=Path,
+        default=None,
+        help="toolbox_protocol's toolbox_comparison.json; adds the Table 7 pairing and follow-up",
+    )
     args = parser.parse_args(argv)
-    md = render(args.run_dir, args.title, args.extraction_report)
+    md = render(args.run_dir, args.title, args.extraction_report, args.toolbox_comparison)
     (args.run_dir / "results.md").write_text(md, encoding="utf-8")
     print(md)
     return 0

@@ -37,19 +37,28 @@ python3.11 -m venv ~/.venvs/rppg-extract && ~/.venvs/rppg-extract/bin/pip instal
 ~/.venvs/pranascan/bin/python -m learning.benchmarks.align_check \
     --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest.json --write-filtered
 
-# 4. Score five methods plus the production path; gate on the production path.
+# 4. Score five methods, the production path and the four rPPG-Toolbox ports (*_tb);
+#    gate on the production path.
 ~/.venvs/pranascan/bin/python -m learning.eval_kit.eval_runner \
     --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest_aligned.json \
-    --methods green,chrom,pos,ica,pbv_i30,prod_pos --candidate prod_pos \
+    --methods green,chrom,pos,ica,pbv_i30,prod_pos,green_tb,ica_tb,pos_tb,chrom_tb \
+    --candidate prod_pos \
     --mae-max 5 --group-mae-max 5 --output-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
 
-# 5. Tables for the PR: PranaScan results, and the rPPG-Toolbox comparison.
-~/.venvs/pranascan/bin/python -m learning.benchmarks.report --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1 \
-    --extraction-report $PRANASCAN_DATA_ROOT/derived/ubfc/extraction_report.json
+# 5. Tables for the PR: the rPPG-Toolbox comparison first (report.py reads its JSON), then
+#    PranaScan results.
 ~/.venvs/pranascan/bin/python -m learning.benchmarks.toolbox_protocol \
     --manifest $PRANASCAN_DATA_ROOT/derived/ubfc/manifest_aligned.json \
     --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1
+~/.venvs/pranascan/bin/python -m learning.benchmarks.report --run-dir $PRANASCAN_DATA_ROOT/runs/ubfc-v1 \
+    --extraction-report $PRANASCAN_DATA_ROOT/derived/ubfc/extraction_report.json \
+    --toolbox-comparison $PRANASCAN_DATA_ROOT/runs/ubfc-v1/toolbox_comparison.json
 ```
+
+`green`, `ica`, `chrom` and `pos` use the production HR path (sub-harmonic frequency pick, then
+peak intervals). `green_tb`, `ica_tb`, `chrom_tb` and `pos_tb` are rPPG-Toolbox's own GREEN,
+ICA_POH (with JADE), CHROME_DEHAAN and POS_WANG plus its FFT HR, ported from commit b7500b8
+(`learning/eval_kit/toolbox_baselines.py`); they are the rows to read next to Table 7.
 
 The release gate exits 1 on UBFC by design: the dataset has no skin-type labels, so the parity
 gates read "insufficient evidence" rather than pass.
@@ -62,8 +71,8 @@ gates read "insufficient evidence" rather than pass.
 | `ubfc_stream.py` | Lists the UBFC Drive folder and runs download, extract, delete per subject, so the whole dataset never sits on disk |
 | `build_manifest.py` | Per session: three patch traces plus a fused one, reference CSV on the video's clock, waveform and oximeter-HR CSVs, `extraction_report.json` (frames read, face loss, ground-truth length vs frames, reference vs oximeter HR) |
 | `align_check.py` | Lag between the production POS waveform and the contact PPG, checked against a windowed-HR lag that cannot alias to a neighbouring beat (`lag_over_limit` needs both past 1 s); reference vs oximeter HR; writes `manifest_aligned.json` without flagged sessions |
-| `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, a per-subject error table, and (with `--extraction-report`) the subjects whose timestamps were repaired |
-| `toolbox_protocol.py` | Scores PranaScan's session HR against the rPPG-Toolbox label HR (FFT of the detrended, band-passed PPG) with the toolbox's metric and standard-error formulas, next to the toolbox paper's Table 7 UBFC-rPPG rows |
+| `report.py` | `results.md`: per-method MAE, RMSE, Pearson r, abstention, a per-subject error table, (with `--toolbox-comparison`) the toolbox ports next to Table 7, `pos_tb` vs `prod_pos` and the frequency-picker follow-up, and (with `--extraction-report`) the subjects whose timestamps were repaired |
+| `toolbox_protocol.py` | Scores PranaScan's session HR against the rPPG-Toolbox label HR (FFT of the detrended, band-passed PPG) with the toolbox's metric and standard-error formulas, next to the toolbox paper's Table 7 UBFC-rPPG rows, with a paired table of each Table 7 method, its `*_tb` port and PranaScan's own baseline |
 
 ## Repeated timestamps in `ground_truth.txt`
 

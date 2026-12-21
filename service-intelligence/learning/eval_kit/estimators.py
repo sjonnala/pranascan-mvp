@@ -11,7 +11,8 @@ Ubiquitous language
 Classical baselines (``green``, ``chrom``, ``pos``, ``ica``) come from
 ``learning.phase1.baselines.compare_methods`` unchanged. They always answer when a peak exists;
 their ``confidence`` is the spectral quality score (cardiac-band power fraction), which is not a
-calibrated probability. ``pbv_i30`` is the Cycle-1 DSP-autoresearch winner with its own logistic
+calibrated probability. ``green_tb``, ``ica_tb``, ``pos_tb`` and ``chrom_tb`` are rPPG-Toolbox's
+unsupervised methods and FFT HR (``toolbox_baselines``), for comparison with its published table. ``pbv_i30`` is the Cycle-1 DSP-autoresearch winner with its own logistic
 confidence and abstention. ``prod_pos`` is the code that ships: it calls
 ``app.services.rppg_processor.process_frames`` unchanged, so its "no reliable pulse" abstention
 is scored too (benchmark plan, eval-kit gap 1). Its confidence is a ranking score built from the
@@ -36,13 +37,16 @@ import numpy as np
 from app.services.rppg_processor import FrameSample
 
 from . import pbv_i30
+from .toolbox_baselines import TOOLBOX_METHODS, ToolboxBaselineEstimator
 
 CLASSICAL_METHODS: tuple[str, ...] = ("green", "chrom", "pos", "ica")
 PBV_METHOD = "pbv_i30"
 PROD_METHOD = "prod_pos"
-BUILTIN_METHODS: tuple[str, ...] = (*CLASSICAL_METHODS, PBV_METHOD, PROD_METHOD)
+BUILTIN_METHODS: tuple[str, ...] = (*CLASSICAL_METHODS, PBV_METHOD, PROD_METHOD, *TOOLBOX_METHODS)
 #: Methods whose ``confidence`` ranks answers but is not a probability (ECE shows it).
-NON_PROBABILITY_METHODS: frozenset[str] = frozenset((*CLASSICAL_METHODS, PROD_METHOD))
+NON_PROBABILITY_METHODS: frozenset[str] = frozenset(
+    (*CLASSICAL_METHODS, PROD_METHOD, *TOOLBOX_METHODS)
+)
 
 HR_BIN_MIN_BPM = 40
 HR_BIN_MAX_BPM = 180
@@ -490,6 +494,9 @@ def build_estimators(methods: Sequence[str], plugins: Sequence[str] = ()) -> lis
         specs.append(PbvI30Estimator())
     if PROD_METHOD in methods:
         specs.append(ProductionPosEstimator())
+    toolbox = tuple(m for m in methods if m in TOOLBOX_METHODS)
+    if toolbox:
+        specs.append(ToolboxBaselineEstimator(toolbox))
     specs.extend(load_plugin(ref) for ref in plugins)
     seen: set[str] = set()
     for spec in specs:
