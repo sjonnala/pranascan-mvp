@@ -1,6 +1,7 @@
 package com.pranapulse.core.scan.web;
 
 import com.pranapulse.core.scan.domain.ScanResult;
+import com.pranapulse.core.scan.domain.contract.UserFacingFlags;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import java.time.Instant;
@@ -52,7 +53,7 @@ public record ScanResultResponse(
                 scanResult.getMotionScore(),
                 scanResult.getFaceConfidence(),
                 scanResult.getAudioSnrDb(),
-                scanResult.getFlags(),
+                UserFacingFlags.filter(scanResult.getFlags()),
                 scanResult.getWarnings(),
                 scanResult.getTrendAlert(),
                 scanResult.getVascularAgeEstimate(),

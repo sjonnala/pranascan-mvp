@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.config import settings
 from app.schemas.scan import ScanResultSubmit, ScanType
 from app.services.anemia_screen import AnemiaScreenResult, anemia_not_applicable, screen_anemia
 from app.services.morphology_processor import process_morphology_frames
@@ -94,7 +95,8 @@ def evaluate_scan_submission(
         processed_submission.hrv_ms,
     )
     anemia: AnemiaScreenResult | None = None
-    if submission.scan_type == ScanType.STANDARD:
+    # Research-only: gated off by default so no public build returns an anaemia label or score.
+    if settings.anemia_screen_enabled and submission.scan_type == ScanType.STANDARD:
         anemia = _screen_anemia_if_applicable(processed_submission)
 
     anemia_flags = anemia.flags if anemia is not None and not anemia.applicable else []

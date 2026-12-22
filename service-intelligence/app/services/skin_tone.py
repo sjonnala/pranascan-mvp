@@ -261,8 +261,6 @@ def apply_skin_tone_calibration(
     flags_added: list[str] = [
         f"skin_tone_fitzpatrick_type_{fitzpatrick_type.value}",
         f"skin_tone_ita_{ita_angle:.1f}",
-        # Kept for downstream compatibility: signals that skin-tone estimation ran.
-        "skin_tone_calibration_applied",
         "skin_tone_metadata_only",
     ]
 

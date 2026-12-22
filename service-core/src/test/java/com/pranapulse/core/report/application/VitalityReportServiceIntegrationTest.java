@@ -1,6 +1,7 @@
 package com.pranapulse.core.report.application;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
@@ -59,6 +60,10 @@ class VitalityReportServiceIntegrationTest {
         assertEquals(3, report.getScanCount());
         assertEquals(72.0, report.getAvgHrBpm());
         assertTrue(report.getSummaryText().contains(VitalityReportService.DISCLAIMER));
+        // The latest scan carries an anaemia label ("monitor"); the report text must not mention it.
+        assertFalse(report.getSummaryText().toLowerCase().contains("hemoglobin"));
+        assertFalse(report.getSummaryText().toLowerCase().contains("haemoglobin"));
+        assertFalse(report.getSummaryText().contains("monitor"));
         assertEquals(report.getId(), vitalityReportService.getLatest(user.getId()).getId());
     }
 

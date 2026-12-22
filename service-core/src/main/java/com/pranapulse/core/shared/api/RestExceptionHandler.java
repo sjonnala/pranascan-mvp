@@ -1,6 +1,7 @@
 package com.pranapulse.core.shared.api;
 
 import com.pranapulse.core.scan.application.ScanQualityRejectedException;
+import com.pranapulse.core.scan.domain.contract.UserFacingFlags;
 import com.pranapulse.core.scan.web.ScanQualityRejectedResponse;
 import com.pranapulse.core.shared.error.ConflictException;
 import com.pranapulse.core.shared.error.NotFoundException;
@@ -75,7 +76,7 @@ public class RestExceptionHandler {
                         HttpStatus.UNPROCESSABLE_ENTITY.getReasonPhrase(),
                         exception.getMessage(),
                         request.getRequestURI(),
-                        exception.getFlags(),
+                        UserFacingFlags.filter(exception.getFlags()),
                         exception.getRejectionReason()
                 )
         );

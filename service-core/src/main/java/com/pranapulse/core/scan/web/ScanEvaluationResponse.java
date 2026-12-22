@@ -1,6 +1,7 @@
 package com.pranapulse.core.scan.web;
 
 import com.pranapulse.core.scan.application.ScanEvaluationOutcome;
+import com.pranapulse.core.scan.domain.contract.UserFacingFlags;
 import com.fasterxml.jackson.databind.PropertyNamingStrategies;
 import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import java.util.List;
@@ -47,7 +48,7 @@ public record ScanEvaluationResponse(
                 outcome.motionScore(),
                 outcome.faceConfidence(),
                 outcome.audioSnrDb(),
-                outcome.flags(),
+                UserFacingFlags.filter(outcome.flags()),
                 outcome.warnings(),
                 outcome.qualityGatePassed(),
                 outcome.rejectionReason(),
