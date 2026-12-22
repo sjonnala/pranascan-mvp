@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     min_audio_snr_db: float = 15.0
     skip_quality_gate: bool = False
 
+    # Research-only features. The anaemia colour heuristic is not validated and must stay out of
+    # public builds (false-reassurance and medical-device risk); enable only for research runs.
+    anemia_screen_enabled: bool = False
+
     # Latency
     latency_target_ms: int = 15_000  # target: <15s end-to-end scan processing
     internal_service_token: str = "dev-internal-service-token"

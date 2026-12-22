@@ -232,8 +232,9 @@ def test_calibration_preserves_existing_flags():
     assert "low_framerate_upsampled" in calibrated.flags
 
 
-def test_calibration_skin_tone_applied_flag_always_present():
-    """skin_tone_calibration_applied flag must always be added."""
+def test_skin_tone_flags_never_claim_a_calibration():
+    """Nothing is calibrated: the misleading skin_tone_calibration_applied flag is gone."""
     frames = _make_frames(200, 160, 130)
     calibrated, _ = apply_skin_tone_calibration(_make_rppg_result(), frames)
-    assert "skin_tone_calibration_applied" in calibrated.flags
+    assert "skin_tone_calibration_applied" not in calibrated.flags
+    assert "skin_tone_metadata_only" in calibrated.flags

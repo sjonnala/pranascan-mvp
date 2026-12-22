@@ -120,9 +120,8 @@ public class VitalityReportService {
                         + latest.getVascularAgeEstimate().intValue()
                         + " years (wellness indicator)"
                 : "  Vascular Age Estimate  insufficient data");
-        lines.add(latest != null && latest.getAnemiaWellnessLabel() != null
-                ? "  Hemoglobin Proxy       " + latest.getAnemiaWellnessLabel().replace('_', ' ')
-                : "  Hemoglobin Proxy       insufficient data");
+        // No haemoglobin/anaemia line: the anaemia screen is research-only and gated off
+        // (service-intelligence anemia_screen_enabled=False); the report must not advertise it.
         lines.add("");
         if (alertCount > 0) {
             lines.add("-- Wellness Alerts (" + alertCount + ") --");

@@ -17,6 +17,7 @@ import com.pranapulse.core.scan.domain.ScanSessionStatus;
 import com.pranapulse.core.scan.domain.ScanType;
 import com.pranapulse.core.scan.repository.ScanResultRepository;
 import com.pranapulse.core.scan.repository.ScanSessionRepository;
+import com.pranapulse.core.scan.web.ScanResultResponse;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -100,6 +101,36 @@ class ScanSessionServiceIntegrationTest {
         assertEquals(List.of("borderline_noise"), scanResult.getFlags());
         assertEquals(List.of("borderline_noise"), scanResult.getWarnings());
         assertTrue(scanResultRepository.findBySessionId(session.getId()).isPresent());
+    }
+
+    @Test
+    void storesInternalFlagsButReturnsOnlyUserFacingFlags() {
+        User user = userRepository.save(new User("oidc-subject-flags", "scan-flags@example.com", "Scan Flags", null));
+        consentService.grantConsent(user.getId(), "1.0", "wellness_screening", null, null);
+        ScanSession session = scanSessionService.createSession(
+                user.getId(),
+                new CreateScanSessionCommand(ScanType.STANDARD, "Pixel 9", "1.2.0")
+        );
+        List<String> mixed = List.of(
+                "borderline_noise",
+                "skin_tone_fitzpatrick_type_6",
+                "skin_tone_metadata_only",
+                "spectral_snr_db:1.50",
+                "anemia_not_applicable_reason:no_conjunctival_roi");
+        ScanEvaluationOutcome base = successOutcome();
+        when(scanEvaluationService.evaluate(any())).thenReturn(new ScanEvaluationOutcome(
+                base.hrBpm(), base.hrvMs(), base.spo2(), base.stiffnessIndex(), base.respiratoryRate(),
+                base.voiceJitterPct(), base.voiceShimmerPct(), base.qualityScore(), base.lightingScore(),
+                base.motionScore(), base.faceConfidence(), base.audioSnrDb(), mixed, base.warnings(),
+                base.qualityGatePassed(), base.rejectionReason(), base.vascularAgeEstimate(),
+                base.vascularAgeConfidence(), base.hbProxyScore(), base.anemiaWellnessLabel(),
+                base.anemiaConfidence()));
+
+        ScanResult scanResult = scanSessionService.completeSession(user.getId(), session.getId(), sampleCommand());
+
+        assertTrue(scanResultRepository.findBySessionId(session.getId()).isPresent());
+        assertEquals(mixed, scanResult.getFlags());
+        assertEquals(List.of("borderline_noise"), ScanResultResponse.from(scanResult).flags());
     }
 
     @Test

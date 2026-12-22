@@ -23,6 +23,7 @@ import math
 import numpy as np
 import pytest
 
+from app.config import Settings, settings
 from app.schemas.scan import FrameSampleSchema, ScanResultSubmit, ScanType
 from app.services import rppg_processor as rp
 from app.services.rppg_processor import FrameSample, process_frames
@@ -492,6 +493,36 @@ def test_low_fps_scan_does_not_keep_client_hrv():
     assert "hrv_withheld_low_fps" in evaluation.flags
 
 
+@pytest.fixture
+def anemia_enabled(monkeypatch):
+    """The anaemia screen is research-only and off by default; these tests switch it on."""
+    monkeypatch.setattr(settings, "anemia_screen_enabled", True)
+
+
+def test_anemia_screen_is_off_by_default():
+    assert Settings().anemia_screen_enabled is False
+
+
+def test_anemia_gate_off_returns_no_anemia_output_even_with_conjunctival_roi(monkeypatch):
+    monkeypatch.setattr(settings, "anemia_screen_enabled", False)
+    evaluation = evaluate_scan_submission(
+        _submission(
+            _make_trace(hr_bpm=70.0, seed=9),
+            conjunctival_r_mean=180.0,
+            conjunctival_g_mean=120.0,
+            conjunctival_b_mean=100.0,
+        )
+    )
+    assert evaluation.hb_proxy_score is None
+    assert evaluation.anemia_wellness_label is None
+    assert evaluation.anemia_confidence is None
+    assert evaluation.anemia_applicable is False
+    assert evaluation.anemia_not_applicable_reason is None
+    assert not any(flag.startswith("anemia") for flag in evaluation.flags)
+    assert evaluation.submission.hr_bpm is not None  # the rest of the scan is unaffected
+
+
+@pytest.mark.usefixtures("anemia_enabled")
 def test_standard_face_scan_does_not_run_anemia_on_face_pixels():
     evaluation = evaluate_scan_submission(_submission(_make_trace(hr_bpm=70.0, seed=9)))
     assert evaluation.hb_proxy_score is None
@@ -503,6 +534,7 @@ def test_standard_face_scan_does_not_run_anemia_on_face_pixels():
     assert "anemia_not_applicable_reason:no_conjunctival_roi" in evaluation.flags
 
 
+@pytest.mark.usefixtures("anemia_enabled")
 def test_anemia_runs_only_with_explicit_conjunctival_roi():
     evaluation = evaluate_scan_submission(
         _submission(
@@ -518,6 +550,7 @@ def test_anemia_runs_only_with_explicit_conjunctival_roi():
     assert "anemia_not_applicable" not in evaluation.flags
 
 
+@pytest.mark.usefixtures("anemia_enabled")
 def test_partial_conjunctival_roi_is_not_applicable():
     evaluation = evaluate_scan_submission(
         _submission(_make_trace(hr_bpm=70.0, seed=9), conjunctival_r_mean=180.0)
@@ -526,6 +559,7 @@ def test_partial_conjunctival_roi_is_not_applicable():
     assert evaluation.hb_proxy_score is None
 
 
+@pytest.mark.usefixtures("anemia_enabled")
 def test_deep_dive_scan_skips_anemia_entirely():
     evaluation = evaluate_scan_submission(
         _submission(_make_trace(hr_bpm=70.0, seed=9), scan_type=ScanType.DEEP_DIVE)
