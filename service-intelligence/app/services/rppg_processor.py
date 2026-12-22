@@ -101,6 +101,20 @@ BUTTER_ORDER = 4
 MIN_SPECTRAL_QUALITY = 0.05
 PEAK_DISTANCE_FRACTION = 0.65
 
+# Half-rate guard for beat spacing (issue #11). The sub-harmonic-summation
+# picker can lock onto half the heart rate on noisy traces, and the peak
+# spacing it sets then skips every other beat. When the zero-padded
+# periodogram peak lies at about twice that pick, the two readings are
+# spectrally ambiguous: a slow pulse with a strong 2nd harmonic and a fast
+# pulse with noise near half its rate both put power at f and 2f. What tells
+# them apart is phase: a real harmonic stays phase-locked to its fundamental
+# (phi_2f - 2*phi_f is constant), noise near f does not. The doubled spacing
+# is used only when that coupling is weak. Abstention never uses this.
+HALF_RATE_RATIO_MIN = 1.8
+HALF_RATE_RATIO_MAX = 2.2
+HARMONIC_PHASE_LOCK_MAX = 0.6
+PHASE_LOCK_BANDWIDTH_HZ = 0.15
+
 # Windowed POS (Wang et al. 2017): window length in seconds. 1.6 s is the
 # paper's default (about one cardiac cycle at 40 BPM). Configurable per call.
 POS_WINDOW_S = 1.6
@@ -191,16 +205,7 @@ def process_frames(
             abstention_reason=abstention_reasons[0],
         )
 
-    prominence = max(0.01, float(np.std(bvp_signal.bvp)) * 0.08)
-    min_peak_distance = max(
-        1,
-        int(PEAK_DISTANCE_FRACTION * bvp_signal.sample_rate_hz / dominant_frequency),
-    )
-    peaks, _ = signal.find_peaks(
-        bvp_signal.bvp,
-        distance=min_peak_distance,
-        prominence=prominence,
-    )
+    peaks = _detect_beats(bvp_signal.bvp, bvp_signal.sample_rate_hz, dominant_frequency)
 
     if len(peaks) < 3:
         flags.append("insufficient_peaks")
@@ -602,3 +607,78 @@ def _dominant_frequency(
         shs_score[idx] = total
 
     return float(masked_freqs[int(np.argmax(shs_score))])
+
+
+def _padded_periodogram_peak(
+    trace: np.ndarray,
+    sample_rate_hz: float,
+    low_hz: float,
+    high_hz: float,
+) -> float | None:
+    """Plain periodogram peak in [low_hz, high_hz], zero-padded to the next power of two."""
+    nfft = int(2 ** math.ceil(math.log2(max(len(trace), 2))))
+    frequencies, power = signal.periodogram(trace, fs=sample_rate_hz, nfft=nfft)
+    mask = (frequencies >= low_hz) & (frequencies <= high_hz)
+    if not np.any(mask) or float(np.max(power[mask])) <= 0.0:
+        return None
+    return float(frequencies[mask][int(np.argmax(power[mask]))])
+
+
+def _harmonic_phase_lock(trace: np.ndarray, sample_rate_hz: float, fundamental_hz: float) -> float:
+    """Phase coupling of the ``f`` and ``2f`` components, in [0, 1].
+
+    Each component is isolated with a narrow band-pass (+/-PHASE_LOCK_BANDWIDTH_HZ)
+    and its instantaneous phase taken from the analytic signal. Returns
+    ``|mean(exp(i*(phi_2f - 2*phi_f)))|`` over the central 80% of the trace:
+    near 1 when the 2f component is a harmonic of a real pulse at f, low when
+    the power at f is noise unrelated to the pulse at 2f.
+    """
+    nyquist = sample_rate_hz / 2.0
+
+    def analytic(center_hz: float) -> np.ndarray:
+        low = max(center_hz - PHASE_LOCK_BANDWIDTH_HZ, 0.05) / nyquist
+        high = min(center_hz + PHASE_LOCK_BANDWIDTH_HZ, 0.95 * nyquist) / nyquist
+        b, a = signal.butter(2, [low, high], btype="bandpass")
+        return signal.hilbert(signal.filtfilt(b, a, trace))
+
+    phase_f = np.angle(analytic(fundamental_hz))
+    phase_2f = np.angle(analytic(2.0 * fundamental_hz))
+    edge = len(trace) // 10
+    core = slice(edge, len(trace) - edge)
+    return float(np.abs(np.mean(np.exp(1j * (phase_2f[core] - 2.0 * phase_f[core])))))
+
+
+def _detect_beats(trace: np.ndarray, sample_rate_hz: float, dominant_hz: float) -> np.ndarray:
+    """Beat (systolic peak) indices. Spacing comes from the half-rate-guarded frequency."""
+    spacing_hz = _beat_spacing_frequency(trace, sample_rate_hz, dominant_hz)
+    prominence = max(0.01, float(np.std(trace)) * 0.08)
+    min_peak_distance = max(1, int(PEAK_DISTANCE_FRACTION * sample_rate_hz / spacing_hz))
+    peaks, _ = signal.find_peaks(trace, distance=min_peak_distance, prominence=prominence)
+    return peaks
+
+
+def _beat_spacing_frequency(
+    trace: np.ndarray,
+    sample_rate_hz: float,
+    picked_hz: float,
+) -> float:
+    """Frequency that sets the minimum peak spacing in ``process_frames``.
+
+    Starts from the sub-harmonic-summation pick. Switches to the zero-padded
+    periodogram peak only when that peak sits at HALF_RATE_RATIO_MIN to
+    HALF_RATE_RATIO_MAX times the pick (a possible half-rate lock) and the
+    pick's 2f component is not phase-locked to it (so it is not a harmonic of
+    a real slow pulse). Otherwise returns the pick unchanged.
+    """
+    candidate = _padded_periodogram_peak(trace, sample_rate_hz, HR_LOW_HZ, HR_HIGH_HZ)
+    if candidate is None or picked_hz <= 0.0:
+        return picked_hz
+    if not (HALF_RATE_RATIO_MIN <= candidate / picked_hz <= HALF_RATE_RATIO_MAX):
+        return picked_hz
+    if 2.0 * picked_hz + PHASE_LOCK_BANDWIDTH_HZ >= 0.95 * sample_rate_hz / 2.0:
+        return picked_hz
+    try:
+        lock = _harmonic_phase_lock(trace, sample_rate_hz, picked_hz)
+    except ValueError:
+        return picked_hz
+    return candidate if lock < HARMONIC_PHASE_LOCK_MAX else picked_hz
