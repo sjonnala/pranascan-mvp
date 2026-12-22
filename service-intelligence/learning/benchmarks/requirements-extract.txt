@@ -1,0 +1,8 @@
+# Face-landmark extraction for build_manifest only. Install in its own virtualenv (Python 3.11
+# or 3.12): mediapipe 0.10.30 and later dropped the mp.solutions.face_mesh API that
+# learning/phase1/roi.py uses, and 0.10.21 needs protobuf < 5, which clashes with the service's
+# protobuf==5.26.1 pin. The eval kit itself runs in the normal service environment.
+mediapipe==0.10.21
+opencv-python>=4.9.0,<5
+scipy>=1.12.0
+numpy<2

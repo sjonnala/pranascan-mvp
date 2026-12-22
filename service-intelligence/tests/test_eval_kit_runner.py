@@ -143,7 +143,8 @@ def _sessions(n_per_type=6):
 
 def _run_with(oracle, sessions):
     rows = []
-    cfg = er.RunConfig(n_boot=0)
+    # Six subjects per group here, so lower the 30-subject evidence floor for these gate tests.
+    cfg = er.RunConfig(n_boot=0, gates=er.GateConfig(min_group_subjects=5))
     for s in sessions:
         oracle.current = s
         rows += er.evaluate_sessions([s], [oracle], cfg)

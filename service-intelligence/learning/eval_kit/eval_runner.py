@@ -13,8 +13,13 @@ Implements the protocol from ``PranaScan-LowCaliber-Phone-Audit.md`` sec. 5 and
    abstention-rate ratio, each with a subject-level bootstrap 95% CI. Breakdowns by Fitzpatrick
    group, FPS bin, lighting, motion, device and dataset follow.
 4. Release gates run on the candidate method: parity gap <= 1.5 BPM and abstention-rate ratio
-   <= 1.25 across Fitzpatrick groups. Gates fail closed: fewer than two Fitzpatrick groups with
-   enough data is a failure, because fairness cannot be shown. The process exits 0 when every
+   <= 1.25 across Fitzpatrick groups (or an absolute abstention difference <= 5 points, since
+   the ratio is infinite at 0% vs 1%). A group counts only with >= 30 distinct subjects
+   (``min_group_subjects``) as well as >= 5 items. Gates fail closed: fewer than two Fitzpatrick
+   groups with enough evidence is a failure ("insufficient evidence"), because fairness cannot
+   be shown. Optional gates add a per-group MAE ceiling and overall MAE, coverage, ECE and
+   no-pulse limits; ``gate_on_ci_upper`` judges MAE and the parity gap by the upper end of
+   their subject-bootstrap 95% CI instead of the point value. The process exits 0 when every
    gate passes and 1 otherwise, so CI can block a release on it.
 
 Usage::
@@ -48,7 +53,7 @@ from learning.phase1.common import ensure_output_dir
 from . import metrics as mx
 from .estimators import (
     BUILTIN_METHODS,
-    CLASSICAL_METHODS,
+    NON_PROBABILITY_METHODS,
     PBV_METHOD,
     EstimatorSpec,
     build_estimators,
@@ -93,8 +98,16 @@ class GateConfig:
 
     parity_gap_max_bpm: float = 1.5
     abstention_ratio_max: float = 1.25
+    # The ratio gate also passes when max - min group abstention rate is at most this.
+    abstention_diff_floor: float = 0.05
     min_group_n: int = 5
+    # Evidence floor: distinct subjects a Fitzpatrick group needs to count (benchmark plan v1).
+    min_group_subjects: int = 30
     level: str = "session"
+    # Every qualifying Fitzpatrick group's MAE must be at or under this (off unless set).
+    group_mae_max_bpm: float | None = None
+    # Judge MAE and the parity gap by the upper end of their bootstrap 95% CI.
+    gate_on_ci_upper: bool = False
     # Optional gates from the audit's Stage (c) acceptance table (off unless set).
     mae_max_bpm: float | None = None
     min_coverage: float | None = None
@@ -259,9 +272,18 @@ def _round(x: float, nd: int = 4) -> float | None:
     return round(float(x), nd)
 
 
-def _core_metrics(pred, ref, raw, conf, fitz, min_group_n) -> dict[str, float]:
+def _core_metrics(
+    pred, ref, raw, conf, fitz, min_group_n, subjects=None, min_group_subjects=0
+) -> dict[str, float]:
     curve = mx.risk_coverage(raw, ref, conf)
-    par = mx.parity(pred, ref, fitz, min_answered=min_group_n)
+    par = mx.parity(
+        pred,
+        ref,
+        fitz,
+        min_answered=min_group_n,
+        subjects=subjects,
+        min_subjects=min_group_subjects,
+    )
     return {
         "mae": mx.mae(pred, ref),
         "rmse": mx.rmse(pred, ref),
@@ -278,21 +300,44 @@ def _core_metrics(pred, ref, raw, conf, fitz, min_group_n) -> dict[str, float]:
 
 
 def score_method_level(
-    rows: Sequence[EvalRow], n_boot: int = 1000, seed: int = 2026, min_group_n: int = 5
+    rows: Sequence[EvalRow],
+    n_boot: int = 1000,
+    seed: int = 2026,
+    min_group_n: int = 5,
+    min_group_subjects: int = 0,
 ) -> dict[str, Any]:
     pred, ref, raw, conf = (_arr(rows, a) for a in ("hr_pred", "hr_ref", "hr_raw", "conf"))
     fitz = np.array([r.fitz_group for r in rows], dtype=object)
     subjects = [r.subject_id for r in rows]
-    point = _core_metrics(pred, ref, raw, conf, fitz, min_group_n)
+    subj_arr = np.array(subjects, dtype=object)
+    point = _core_metrics(pred, ref, raw, conf, fitz, min_group_n, subj_arr, min_group_subjects)
 
     def _stat(idx: np.ndarray) -> dict[str, float]:
         if idx.size == 0:
             return {k: float("nan") for k in point}
-        return _core_metrics(pred[idx], ref[idx], raw[idx], conf[idx], fitz[idx], min_group_n)
+        # A bootstrap draw repeats subjects; keep their ids so the subject floor still counts
+        # distinct people in the draw.
+        return _core_metrics(
+            pred[idx],
+            ref[idx],
+            raw[idx],
+            conf[idx],
+            fitz[idx],
+            min_group_n,
+            subj_arr[idx],
+            min_group_subjects,
+        )
 
     ci = mx.subject_bootstrap(subjects, _stat, n_boot=n_boot, seed=seed) if n_boot > 0 else {}
     curve = mx.risk_coverage(raw, ref, conf)
-    par = mx.parity(pred, ref, fitz, min_answered=min_group_n)
+    par = mx.parity(
+        pred,
+        ref,
+        fitz,
+        min_answered=min_group_n,
+        subjects=subj_arr,
+        min_subjects=min_group_subjects,
+    )
 
     strata: dict[str, dict[str, dict[str, Any]]] = {}
     for stratum in STRATA:
@@ -331,7 +376,11 @@ def score_method_level(
             "group_mae": {k: _round(v) for k, v in par.group_mae.items()},
             "group_abstention_rate": {k: _round(v) for k, v in par.group_abstention.items()},
             "qualifying_groups": list(par.qualifying_groups),
+            "abstention_rate_diff": _round(
+                mx.abstention_rate_diff(par.group_abstention, par.qualifying_groups)
+            ),
             "min_group_n": min_group_n,
+            "min_group_subjects": min_group_subjects,
         },
         "strata": strata,
     }
@@ -342,30 +391,78 @@ def evaluate_gates(card: dict[str, Any], gates: GateConfig) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     qualifying = card["fairness"]["qualifying_groups"]
 
-    def _check(name: str, value: Any, threshold: float, op: str, reason: str = "") -> None:
+    def _check(
+        name: str,
+        value: Any,
+        threshold: float,
+        op: str,
+        reason: str = "",
+        alt_pass: bool = False,
+        note: str = "",
+    ) -> None:
         if value is None or (isinstance(value, float) and math.isnan(value)):
             passed, why = False, reason or "insufficient_data"
         else:
+            if isinstance(value, str):  # "inf" after JSON round-trips
+                value = float(value)
             passed = value <= threshold if op == "<=" else value >= threshold
+            passed = passed or alt_pass
             why = "" if passed else "threshold_exceeded"
-        checks.append(
-            {
-                "gate": name,
-                "value": value,
-                "op": op,
-                "threshold": threshold,
-                "passed": bool(passed),
-                "reason": why,
-            }
-        )
+        check = {
+            "gate": name,
+            "value": value,
+            "op": op,
+            "threshold": threshold,
+            "passed": bool(passed),
+            "reason": why,
+        }
+        if note:
+            check["note"] = note
+        checks.append(check)
 
-    insufficient = f"needs >= 2 Fitzpatrick groups with >= {gates.min_group_n} items"
-    gap = m["parity_gap_bpm"]["value"] if len(qualifying) >= 2 else None
-    ratio = m["abstention_ratio"]["value"] if len(qualifying) >= 2 else None
+    def _value(metric: str) -> Any:
+        if gates.gate_on_ci_upper:
+            hi = m[metric]["ci95"][1]
+            return hi if hi is not None else m[metric]["value"]
+        return m[metric]["value"]
+
+    insufficient = (
+        f"insufficient_evidence: needs >= 2 Fitzpatrick groups with >= {gates.min_group_subjects} "
+        f"subjects and >= {gates.min_group_n} items"
+    )
+    enough = len(qualifying) >= 2
+    gap = _value("parity_gap_bpm") if enough else None
+    ratio = m["abstention_ratio"]["value"] if enough else None
+    diff = card["fairness"].get("abstention_rate_diff")
+    small_diff = enough and diff is not None and diff <= gates.abstention_diff_floor
     _check("fitzpatrick_parity_gap_bpm", gap, gates.parity_gap_max_bpm, "<=", insufficient)
-    _check("abstention_rate_ratio", ratio, gates.abstention_ratio_max, "<=", insufficient)
+    _check(
+        "abstention_rate_ratio",
+        ratio,
+        gates.abstention_ratio_max,
+        "<=",
+        insufficient,
+        alt_pass=small_diff,
+        note=(
+            f"abstention difference {diff:.3f} <= {gates.abstention_diff_floor}"
+            if small_diff
+            else ""
+        ),
+    )
+    if gates.group_mae_max_bpm is not None:
+        group_mae = card["fairness"]["group_mae"]
+        values = [group_mae.get(g) for g in qualifying]
+        worst = (
+            max(v for v in values if v is not None) if qualifying and None not in values else None
+        )
+        why = (
+            "insufficient_evidence: no Fitzpatrick group qualifies"
+            if not qualifying
+            else "a qualifying group has too few answered items for an MAE"
+        )
+        _check("group_mae_bpm_worst", worst, gates.group_mae_max_bpm, "<=", why)
     if gates.mae_max_bpm is not None:
-        _check("mae_bpm", m["mae"]["value"], gates.mae_max_bpm, "<=")
+        _check("mae_bpm", _value("mae"), gates.mae_max_bpm, "<=")
     if gates.min_coverage is not None:
         _check("coverage", m["coverage"]["value"], gates.min_coverage, ">=")
     if gates.ece_max is not None:
@@ -393,8 +490,14 @@ def build_scorecard(
         for level in LEVELS:
             subset = [r for r in rows if r.method == method and r.level == level]
             if subset:
-                card = score_method_level(subset, cfg.n_boot, cfg.seed, cfg.gates.min_group_n)
-                card["confidence_is_probability"] = method not in CLASSICAL_METHODS
+                card = score_method_level(
+                    subset,
+                    cfg.n_boot,
+                    cfg.seed,
+                    cfg.gates.min_group_n,
+                    cfg.gates.min_group_subjects,
+                )
+                card["confidence_is_probability"] = method not in NON_PROBABILITY_METHODS
                 results[method][level] = card
     gate_level = cfg.gates.level
     if gate_level not in results[candidate]:
@@ -570,8 +673,8 @@ def render_markdown(card: dict[str, Any]) -> str:
             )
     lines += [
         "",
-        "† Classical confidence is the spectral quality score, not a probability; its ECE shows "
-        "that it is uncalibrated.",
+        "† Confidence is a ranking score, not a probability (classical: spectral quality; "
+        "prod_pos: logistic of the spectral SNR); its ECE shows that it is uncalibrated.",
     ]
     for stratum in ("fitz_group", "fps_bin", "lighting"):
         lines += [
@@ -641,7 +744,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--gate-level", choices=LEVELS, default="session")
     parser.add_argument("--parity-gap-max", type=float, default=1.5)
     parser.add_argument("--abstention-ratio-max", type=float, default=1.25)
+    parser.add_argument("--abstention-diff-floor", type=float, default=0.05)
     parser.add_argument("--min-group-n", type=int, default=5)
+    parser.add_argument("--min-group-subjects", type=int, default=30)
+    parser.add_argument("--group-mae-max", type=float, default=None)
+    parser.add_argument("--gate-on-ci-upper", action="store_true")
     parser.add_argument("--mae-max", type=float, default=None)
     parser.add_argument("--min-coverage", type=float, default=None)
     parser.add_argument("--ece-max", type=float, default=None)
@@ -673,8 +780,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         gates=GateConfig(
             parity_gap_max_bpm=args.parity_gap_max,
             abstention_ratio_max=args.abstention_ratio_max,
+            abstention_diff_floor=args.abstention_diff_floor,
             min_group_n=args.min_group_n,
+            min_group_subjects=args.min_group_subjects,
             level=args.gate_level,
+            group_mae_max_bpm=args.group_mae_max,
+            gate_on_ci_upper=args.gate_on_ci_upper,
             mae_max_bpm=args.mae_max,
             min_coverage=args.min_coverage,
             ece_max=args.ece_max,

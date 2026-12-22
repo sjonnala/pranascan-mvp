@@ -11,8 +11,12 @@ Ubiquitous language
 Classical baselines (``green``, ``chrom``, ``pos``, ``ica``) come from
 ``learning.phase1.baselines.compare_methods`` unchanged. They always answer when a peak exists;
 their ``confidence`` is the spectral quality score (cardiac-band power fraction), which is not a
-calibrated probability. ``pbv_i30`` is the Cycle-1 DSP-autoresearch winner with its own logistic
-confidence and abstention. Learned models plug in through ``ModelEstimator`` (any callable),
+calibrated probability. ``green_tb``, ``ica_tb``, ``pos_tb`` and ``chrom_tb`` are rPPG-Toolbox's
+unsupervised methods and FFT HR (``toolbox_baselines``), for comparison with its published table. ``pbv_i30`` is the Cycle-1 DSP-autoresearch winner with its own logistic
+confidence and abstention. ``prod_pos`` is the code that ships: it calls
+``app.services.rppg_processor.process_frames`` unchanged, so its "no reliable pulse" abstention
+is scored too (benchmark plan, eval-kit gap 1). Its confidence is a ranking score built from the
+processor's spectral SNR, not a probability. Learned models plug in through ``ModelEstimator`` (any callable),
 ``ModelEstimator.from_onnx`` or ``ModelEstimator.from_torch``; torch and onnxruntime are imported
 only when used.
 
@@ -33,10 +37,16 @@ import numpy as np
 from app.services.rppg_processor import FrameSample
 
 from . import pbv_i30
+from .toolbox_baselines import TOOLBOX_METHODS, ToolboxBaselineEstimator
 
 CLASSICAL_METHODS: tuple[str, ...] = ("green", "chrom", "pos", "ica")
 PBV_METHOD = "pbv_i30"
-BUILTIN_METHODS: tuple[str, ...] = (*CLASSICAL_METHODS, PBV_METHOD)
+PROD_METHOD = "prod_pos"
+BUILTIN_METHODS: tuple[str, ...] = (*CLASSICAL_METHODS, PBV_METHOD, PROD_METHOD, *TOOLBOX_METHODS)
+#: Methods whose ``confidence`` ranks answers but is not a probability (ECE shows it).
+NON_PROBABILITY_METHODS: frozenset[str] = frozenset(
+    (*CLASSICAL_METHODS, PROD_METHOD, *TOOLBOX_METHODS)
+)
 
 HR_BIN_MIN_BPM = 40
 HR_BIN_MAX_BPM = 180
@@ -135,6 +145,42 @@ class PbvI30Estimator:
         return {
             PBV_METHOD: Estimate(PBV_METHOD, result.hr_bpm, conf, result.raw_hr_bpm, tuple(flags))
         }
+
+
+@dataclass(frozen=True)
+class ProductionPosEstimator:
+    """The shipping path: ``process_frames`` with its "no reliable pulse" abstention.
+
+    ``hr_bpm`` is exactly what the app would report (``None`` when it abstains or fails).
+    ``raw_hr_bpm`` re-runs ``process_frames`` with both abstention thresholds disabled, so
+    risk-coverage and calibration can see what an abstained answer would have been.
+    ``confidence`` maps the spectral SNR through a logistic centred on the production
+    threshold (``0.5`` at ``MIN_SNR_DB``); it ranks answers and is not a probability.
+    """
+
+    snr_scale_db: float = 2.0
+    methods: tuple[str, ...] = (PROD_METHOD,)
+
+    def estimate(self, t_s: np.ndarray, rgb: np.ndarray) -> dict[str, Estimate]:
+        from app.services.rppg_processor import MIN_SNR_DB, process_frames
+
+        frames = _frames_from_arrays(t_s, rgb)
+        result = process_frames(frames)
+        flags = list(result.flags)
+        raw = result.hr_bpm
+        if result.hr_bpm is None:
+            forced = process_frames(
+                frames, min_snr_db=float("-inf"), min_spectral_quality=float("-inf")
+            )
+            raw = forced.hr_bpm
+            if result.abstained:
+                flags.append("prod_abstained")
+        if result.snr_db is None or not math.isfinite(result.snr_db):
+            conf = 0.0
+        else:
+            z = (result.snr_db - MIN_SNR_DB) / self.snr_scale_db
+            conf = 1.0 / (1.0 + math.exp(-max(min(z, 50.0), -50.0)))
+        return {PROD_METHOD: Estimate(PROD_METHOD, result.hr_bpm, conf, raw, tuple(flags))}
 
 
 # --------------------------------------------------------------------------- #
@@ -446,6 +492,11 @@ def build_estimators(methods: Sequence[str], plugins: Sequence[str] = ()) -> lis
         specs.append(ClassicalEstimator(classical))
     if PBV_METHOD in methods:
         specs.append(PbvI30Estimator())
+    if PROD_METHOD in methods:
+        specs.append(ProductionPosEstimator())
+    toolbox = tuple(m for m in methods if m in TOOLBOX_METHODS)
+    if toolbox:
+        specs.append(ToolboxBaselineEstimator(toolbox))
     specs.extend(load_plugin(ref) for ref in plugins)
     seen: set[str] = set()
     for spec in specs:

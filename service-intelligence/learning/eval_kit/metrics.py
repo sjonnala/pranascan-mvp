@@ -17,6 +17,8 @@ Conventions
 - Parity gap = worst-group MAE minus best-group MAE over Fitzpatrick groups with enough answered
   items. Abstention-rate ratio = max / min abstention rate over the same groups (``inf`` when
   the minimum is 0 and the maximum is not; 1.0 when every group abstains at the same rate).
+  Because the ratio explodes near zero (0% vs 1% is ``inf``), the release gate also accepts a
+  small absolute difference (``abstention_rate_diff``); see ``eval_runner.GateConfig``.
 """
 
 from __future__ import annotations
@@ -204,10 +206,18 @@ def parity(
     groups: Sequence[str],
     min_answered: int = 5,
     exclude: Sequence[str] = ("unknown",),
+    subjects: Sequence[str] | None = None,
+    min_subjects: int = 0,
 ) -> ParityResult:
-    """Fitzpatrick parity gap and abstention-rate ratio over groups with enough data."""
+    """Fitzpatrick parity gap and abstention-rate ratio over groups with enough data.
+
+    A group qualifies with ``>= min_answered`` reference items and, when ``subjects`` is given,
+    ``>= min_subjects`` distinct subjects among them. Counting subjects matters because one
+    person with many sessions (PURE has 6) must not stand for a whole skin group.
+    """
     pred, ref = _f(hr_pred), _f(hr_ref)
     g = np.asarray(groups, dtype=object)
+    subj = None if subjects is None else np.asarray(subjects, dtype=object)
     group_mae: dict[str, float] = {}
     group_abst: dict[str, float] = {}
     qualifying: list[str] = []
@@ -223,7 +233,8 @@ def parity(
         # A group qualifies for both numbers once it has enough reference items; MAE also
         # needs enough answered ones. A group that abstains on everything still counts for the
         # abstention ratio, so a model cannot pass parity by refusing a whole group.
-        if has_ref.sum() >= min_answered:
+        enough_subjects = subj is None or len(set(subj[has_ref])) >= min_subjects
+        if has_ref.sum() >= min_answered and enough_subjects:
             qualifying.append(name)
 
     mae_groups = {k: v for k, v in group_mae.items() if k in qualifying}
@@ -244,6 +255,12 @@ def parity(
     else:
         ratio = float("nan")
     return ParityResult(gap, worst, best, group_mae, ratio, group_abst, tuple(qualifying))
+
+
+def abstention_rate_diff(group_abstention: Mapping[str, float], groups: Sequence[str]) -> float:
+    """Largest minus smallest abstention rate over ``groups`` (``nan`` with fewer than two)."""
+    rates = [group_abstention[g] for g in groups if g in group_abstention]
+    return float(max(rates) - min(rates)) if len(rates) >= 2 else float("nan")
 
 
 def subject_bootstrap(
